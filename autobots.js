@@ -60,6 +60,7 @@ function poolState(balance) {
 function evaluateState(card, now = new Date()) {
   if (!card || !card.configured) return 'unknown';
   if (card.kind === 'spend-only') return 'unknown';
+  if (card.informational) return 'unknown';
   let state = poolState(card.balance);
   if (card.expiresAt) {
     const expiresMs = Date.parse(card.expiresAt);
@@ -119,6 +120,232 @@ function clearFetchers() {
   fetchers.clear();
 }
 
+function registerDefaultFetchers() {
+  // Test-registered fetchers win over defaults for a given provider.
+  for (const [id, fn] of Object.entries(DEFAULT_FETCHERS)) {
+    if (!fetchers.has(id)) registerFetcher(id, fn);
+  }
+}
+
+// --- shared helpers -------------------------------------------------------
+
+async function fetchJson(url, { headers = {}, method = 'GET', body, timeoutMs = 10000 } = {}) {
+  let res;
+  try {
+    res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(timeoutMs) });
+  } catch (e) {
+    const cause = e && e.cause ? ` [${e.cause.code || e.cause}]` : '';
+    throw new Error(`fetch ${url} failed: ${e.message}${cause}`);
+  }
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = null; }
+  }
+  return { res, data, text };
+}
+
+function num(value) {
+  const n = typeof value === 'string' ? Number(value) : value;
+  return isFiniteNumber(n) ? n : null;
+}
+
+function utcMonthStart(now) {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+}
+
+function isoDay(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function daysInMonth(year, monthIndex) {
+  return new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
+}
+
+// --- LiteLLM daily activity (HTTP API only, never direct DB) ---------------
+
+const LITELLM_DAILY_PATH = '/user/daily/activity';
+
+function litellmConfigured(env) {
+  return Boolean(env.LITELLM_ADMIN_KEY && env.LITELLM_BASE_URL);
+}
+
+function litellmBase(env) {
+  return String(env.LITELLM_BASE_URL || '').replace(/\/+$/, '');
+}
+
+async function fetchLiteLlmDaily(env, { startDate, endDate }) {
+  if (!litellmConfigured(env)) return null;
+  const url = `${litellmBase(env)}${LITELLM_DAILY_PATH}?start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}`;
+  const { res, data } = await fetchJson(url, {
+    headers: { Authorization: `Bearer ${env.LITELLM_ADMIN_KEY}` },
+  });
+  if (!res.ok) throw new Error(`LiteLLM daily activity ${res.status}`);
+  if (!data || !Array.isArray(data.results)) throw new Error('LiteLLM daily activity: unexpected response shape');
+  return data.results;
+}
+
+// Model-name routing for the shared LiteLLM gateway. LiteLLM's daily activity
+// is grouped by gateway model name; match the provider families we route.
+const DAILY_MODEL_MATCHERS = {
+  llmapi: /llmapi|kimi|qwen|codex/i,
+  sarvam: /sarvam|glm|gemma|deepseek/i,
+};
+
+function emptyDailyPoint() {
+  return { spend: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+}
+
+function addMetrics(target, metrics) {
+  const spend = num(metrics && metrics.spend);
+  const prompt = num(metrics && metrics.prompt_tokens);
+  const completion = num(metrics && metrics.completion_tokens);
+  const total = num(metrics && metrics.total_tokens);
+  target.spend += spend || 0;
+  target.promptTokens += prompt || 0;
+  target.completionTokens += completion || 0;
+  target.totalTokens += total || 0;
+}
+
+function providerDailyFromResults(results, providerId) {
+  const matcher = DAILY_MODEL_MATCHERS[providerId];
+  const byDate = new Map();
+  for (const row of results || []) {
+    if (!row || typeof row.date !== 'string') continue;
+    const models = row.breakdown && row.breakdown.models ? row.breakdown.models : {};
+    let point = byDate.get(row.date);
+    if (!point) {
+      point = emptyDailyPoint();
+      byDate.set(row.date, point);
+    }
+    for (const [modelName, entry] of Object.entries(models)) {
+      if (!matcher.test(modelName)) continue;
+      addMetrics(point, entry && entry.metrics);
+    }
+  }
+  return byDate;
+}
+
+function mtdFromDaily(results, providerId) {
+  let spend = 0;
+  for (const point of providerDailyFromResults(results, providerId).values()) spend += point.spend;
+  return spend;
+}
+
+function addPoint(target, point) {
+  target.spend += point.spend;
+  target.promptTokens += point.promptTokens;
+  target.completionTokens += point.completionTokens;
+  target.totalTokens += point.totalTokens;
+}
+
+// --- LLMAPI.ai fetcher -----------------------------------------------------
+
+async function fetchLlmApi({ env, now }) {
+  const headers = { Authorization: `Bearer ${env.LLMAPI_API_KEY}` };
+  let creditsResult;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    creditsResult = await fetchJson('https://api.llmapi.ai/v1/credits', { headers });
+    if (creditsResult.res.status !== 503) break;
+  }
+  const { res, data } = creditsResult;
+  if (res.status === 401 || res.status === 403) throw new Error(`LLMAPI auth failed (${res.status})`);
+  if (!res.ok) throw new Error(`LLMAPI /v1/credits ${res.status}`);
+  if (!data || typeof data !== 'object') throw new Error('LLMAPI /v1/credits: unexpected response shape');
+
+  const mode = typeof data.mode === 'string' ? data.mode : 'unknown';
+  const credit = num(data.credits) || 0;
+  const bonus = num(data.credits_bonus) || 0;
+  const balance = { total: null, used: null, remaining: credit + bonus, unit: 'usd', breakdown: [] };
+  const noteParts = [];
+
+  const cap = data.monthly_cap;
+  if (cap && num(cap.limit) !== null && num(cap.limit) > 0) {
+    balance.total = num(cap.limit);
+    balance.used = num(cap.used);
+    balance.remaining = num(cap.remaining);
+    noteParts.push('monthly cap');
+  }
+
+  const informational = mode !== 'prepaid';
+  if (informational) noteParts.push(`mode ${mode} (informational only)`);
+  else noteParts.push('prepaid, non-expiring');
+
+  // Identity is best-effort context; /v1/credits remains the required source.
+  try {
+    const me = await fetchJson('https://api.llmapi.ai/v1/me', { headers });
+    if (me.res.ok && me.data) {
+      const org = me.data.organization && (me.data.organization.name || me.data.organization.slug);
+      if (org) noteParts.push(String(org));
+    }
+  } catch { /* identity is optional */ }
+
+  let mtd = null;
+  if (litellmConfigured(env)) {
+    try {
+      const results = await fetchLiteLlmDaily(env, {
+        startDate: isoDay(utcMonthStart(now)),
+        endDate: isoDay(now),
+      });
+      mtd = { spend: mtdFromDaily(results, 'llmapi'), unit: 'usd' };
+    } catch (e) {
+      noteParts.push(`spend logs unavailable: ${e.message}`);
+    }
+  } else {
+    noteParts.push('LiteLLM not configured for MTD');
+  }
+
+  return {
+    balance,
+    mtd: mtd || { spend: null, unit: 'usd' },
+    informational,
+    note: noteParts.join('; '),
+  };
+}
+
+// --- Sarvam manual card ----------------------------------------------------
+
+async function fetchSarvam({ env, now }) {
+  const raw = env.SARVAM_CREDITS_LAST_KNOWN;
+  const balanceValue = raw === undefined || raw === '' ? null : num(raw);
+  const balance = {
+    total: null,
+    used: null,
+    remaining: balanceValue,
+    unit: 'inr',
+    breakdown: [],
+  };
+  const noteParts = [];
+  if (balanceValue === null) noteParts.push('manual balance not set');
+  else noteParts.push(`manual balance ₹${balanceValue} as of ${env.SARVAM_CREDITS_AS_OF || 'unknown'}`);
+
+  let mtd = null;
+  if (litellmConfigured(env)) {
+    try {
+      const results = await fetchLiteLlmDaily(env, {
+        startDate: isoDay(utcMonthStart(now)),
+        endDate: isoDay(now),
+      });
+      mtd = { spend: mtdFromDaily(results, 'sarvam'), unit: 'inr' };
+    } catch (e) {
+      noteParts.push(`spend logs unavailable: ${e.message}`);
+    }
+  } else {
+    noteParts.push('LiteLLM not configured for MTD');
+  }
+
+  return {
+    balance,
+    mtd: mtd || { spend: null, unit: 'inr' },
+    note: noteParts.join('; '),
+  };
+}
+
+const DEFAULT_FETCHERS = {
+  llmapi: fetchLlmApi,
+  sarvam: fetchSarvam,
+};
+
 function baseCard(provider) {
   return {
     id: provider.id,
@@ -140,6 +367,7 @@ let overviewCache = { t: 0, data: null };
 function resetForTests() {
   clearFetchers();
   overviewCache = { t: 0, data: null };
+  dailyCache.clear();
 }
 
 async function getOverview({ force = false, now = Date.now() } = {}) {
@@ -163,6 +391,7 @@ async function getOverview({ force = false, now = Date.now() } = {}) {
         if (result && result.currency) card.currency = result.currency;
         if (result && result.note) card.note = result.note;
         if (result && result.expiresAt) card.expiresAt = result.expiresAt;
+        if (result && result.informational) card.informational = true;
         card.asOf = (result && result.asOf) || new Date(now).toISOString();
       } catch (e) {
         // allSettled semantics: one failure leaves only this card unknown.
@@ -180,12 +409,104 @@ async function getOverview({ force = false, now = Date.now() } = {}) {
   return cards;
 }
 
+
 // Force the next overview request to fetch fresh provider data (used after a
 // Brave call is recorded, so the visible counter is not stale for 5 minutes).
 function invalidateOverviewCache() {
   const hadData = Boolean(overviewCache.data);
   overviewCache = { t: 0, data: null };
   return hadData;
+}
+
+// --- daily spend route -----------------------------------------------------
+
+const DAILY_PROVIDERS = [
+  { id: 'llmapi', currency: 'USD', unit: 'usd' },
+  { id: 'sarvam', currency: 'INR', unit: 'inr' },
+  { id: 'bedrock', currency: 'USD', unit: 'usd' },
+];
+const DAILY_TTL_MS = 5 * 60_000;
+const dailyCache = new Map(); // month -> { t, data }
+
+function normalizeMonth(month, now) {
+  const fallback = isoDay(utcMonthStart(now)).slice(0, 7);
+  const value = month || fallback;
+  const match = /^(\d{4})-(\d{2})$/.exec(value);
+  if (!match) throw new Error('month must be YYYY-MM');
+  const year = Number(match[1]);
+  const monthIndex = Number(match[2]) - 1;
+  if (monthIndex < 0 || monthIndex > 11) throw new Error('month must be YYYY-MM');
+  return { year, monthIndex, month: `${match[1]}-${match[2]}` };
+}
+
+async function getDaily({ month, now = Date.now(), force = false } = {}) {
+  const current = new Date(now);
+  const normalized = normalizeMonth(month, current);
+  const cacheKey = normalized.month;
+  const cached = dailyCache.get(cacheKey);
+  if (!force && cached && now - cached.t < DAILY_TTL_MS) return cached.data;
+
+  const days = [];
+  const count = daysInMonth(normalized.year, normalized.monthIndex);
+  for (let day = 1; day <= count; day += 1) {
+    days.push({
+      date: `${normalized.month}-${String(day).padStart(2, '0')}`,
+      llmapi: emptyDailyPoint(),
+      sarvam: emptyDailyPoint(),
+      bedrock: emptyDailyPoint(),
+    });
+  }
+  const byDate = new Map(days.map((d) => [d.date, d]));
+  const providers = {};
+  for (const provider of DAILY_PROVIDERS) {
+    providers[provider.id] = {
+      currency: provider.currency,
+      unit: provider.unit,
+      available: false,
+      note: 'not configured',
+      totals: emptyDailyPoint(),
+    };
+  }
+
+  let results = null;
+  let litellmError = null;
+  if (litellmConfigured(process.env)) {
+    try {
+      const endDate = normalized.month === isoDay(current).slice(0, 7)
+        ? isoDay(current)
+        : `${normalized.month}-${String(count).padStart(2, '0')}`;
+      results = await fetchLiteLlmDaily(process.env, {
+        startDate: `${normalized.month}-01`,
+        endDate,
+      });
+    } catch (e) {
+      litellmError = e.message;
+    }
+  }
+
+  for (const provider of DAILY_PROVIDERS) {
+    if (provider.id === 'bedrock') {
+      providers[provider.id].note = 'awaiting Bedrock fetcher (T4)';
+      continue;
+    }
+    if (!litellmConfigured(process.env)) continue;
+    if (litellmError) {
+      providers[provider.id].note = `spend logs unavailable: ${litellmError}`;
+      continue;
+    }
+    providers[provider.id].available = true;
+    providers[provider.id].note = 'LiteLLM daily activity';
+    for (const [date, point] of providerDailyFromResults(results, provider.id)) {
+      const day = byDate.get(date);
+      if (!day) continue; // ignore rows outside the requested month
+      day[provider.id] = point;
+      addPoint(providers[provider.id].totals, point);
+    }
+  }
+
+  const payload = { month: normalized.month, days, providers };
+  dailyCache.set(cacheKey, { t: now, data: payload });
+  return payload;
 }
 
 async function debugAutobots({ now = Date.now() } = {}) {
@@ -230,7 +551,9 @@ module.exports = {
   keyShape,
   registerFetcher,
   clearFetchers,
+  registerDefaultFetchers,
   getOverview,
+  getDaily,
   debugAutobots,
   resetForTests,
   invalidateOverviewCache,
