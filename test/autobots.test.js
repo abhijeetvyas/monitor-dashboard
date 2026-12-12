@@ -184,6 +184,317 @@ test('debug reports reachability and key shape only — never key values', async
   }
 });
 
+// --- T3: LLMAPI + Sarvam + LiteLLM daily ---------------------------------
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function mockFetch(handler) {
+  const original = global.fetch;
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    calls.push({ url: String(url), opts });
+    return handler(String(url), opts || {}, calls.length);
+  };
+  return { calls, restore: () => { global.fetch = original; }, nativeFetch: original };
+}
+
+const LITELLM_ENV = {
+  LITELLM_ADMIN_KEY: 'litellm-admin-test',
+  LITELLM_BASE_URL: 'https://litellm.test',
+};
+
+function litellmResults() {
+  return [
+    {
+      date: '2026-12-01',
+      metrics: { spend: 64.75, prompt_tokens: 999, completion_tokens: 999, total_tokens: 1998, api_requests: 9 },
+      breakdown: {
+        models: {
+          'sarvam-105b': { metrics: { spend: 10.5, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, api_requests: 1 } },
+          'kimi-k2': { metrics: { spend: 1.25, prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, api_requests: 1 } },
+          'global.amazon.ergo-1.0': { metrics: { spend: 2, prompt_tokens: 20, completion_tokens: 10, total_tokens: 30, api_requests: 1 } },
+          'unrelated-model': { metrics: { spend: 50, prompt_tokens: 800, completion_tokens: 900, total_tokens: 1700, api_requests: 6 } },
+        },
+      },
+    },
+    {
+      date: '2026-12-03',
+      metrics: { spend: 2.5, prompt_tokens: 30, completion_tokens: 20, total_tokens: 50, api_requests: 1 },
+      breakdown: {
+        models: {
+          'glm-5.3': { metrics: { spend: 2.5, prompt_tokens: 30, completion_tokens: 20, total_tokens: 50, api_requests: 1 } },
+        },
+      },
+    },
+  ];
+}
+
+test('LLMAPI fetcher normalizes credits + bonus and /v1/me identity', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.LLMAPI_API_KEY = 'llmapi-test-key';
+  const mock = mockFetch((url) => {
+    if (url === 'https://api.llmapi.ai/v1/credits') {
+      return jsonResponse({ credits: 10.5, credits_bonus: 2, currency: 'USD', mode: 'prepaid', gated_on_balance: true });
+    }
+    if (url === 'https://api.llmapi.ai/v1/me') {
+      return jsonResponse({ user: { email: 'a@example.com' }, organization: { name: 'Autobots' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const cards = await autobots.getOverview({ force: true });
+    const card = cards.find((c) => c.id === 'llmapi');
+    assert.equal(card.configured, true);
+    assert.equal(card.balance.remaining, 12.5);
+    assert.equal(card.balance.total, null);
+    assert.equal(card.balance.unit, 'usd');
+    assert.equal(card.state, 'unknown');
+    assert.match(card.note, /prepaid/);
+    assert.match(card.note, /Autobots/);
+    assert.equal(card.mtd.spend, null);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('LLMAPI monthly_cap supplies a real used/total ratio', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.LLMAPI_API_KEY = 'llmapi-test-key';
+  const mock = mockFetch((url) => {
+    if (url.endsWith('/v1/credits')) {
+      return jsonResponse({ credits: 5, credits_bonus: 0, mode: 'prepaid', monthly_cap: { limit: 100, used: 85, remaining: 15 } });
+    }
+    return jsonResponse({}, 404);
+  });
+  try {
+    const cards = await autobots.getOverview({ force: true });
+    const card = cards.find((c) => c.id === 'llmapi');
+    assert.equal(card.balance.total, 100);
+    assert.equal(card.balance.used, 85);
+    assert.equal(card.balance.remaining, 15);
+    assert.equal(card.state, 'warning');
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('LLMAPI non-prepaid mode is informational only, even with a monthly cap', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.LLMAPI_API_KEY = 'llmapi-test-key';
+  const mock = mockFetch((url) => {
+    if (url.endsWith('/v1/credits')) {
+      return jsonResponse({ credits: 100, mode: 'payg', monthly_cap: { limit: 100, used: 95, remaining: 5 } });
+    }
+    return jsonResponse({}, 404);
+  });
+  try {
+    const cards = await autobots.getOverview({ force: true });
+    const card = cards.find((c) => c.id === 'llmapi');
+    assert.equal(card.informational, true);
+    assert.equal(card.state, 'unknown');
+    assert.match(card.note, /payg/);
+    assert.match(card.note, /informational/);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('LLMAPI retries a 503 once, then succeeds', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.LLMAPI_API_KEY = 'llmapi-test-key';
+  let creditsCalls = 0;
+  const mock = mockFetch((url) => {
+    if (url.endsWith('/v1/credits')) {
+      creditsCalls += 1;
+      if (creditsCalls === 1) return jsonResponse({ error: 'temporarily unavailable' }, 503);
+      return jsonResponse({ credits: 7, credits_bonus: 1, mode: 'prepaid' });
+    }
+    return jsonResponse({}, 404);
+  });
+  try {
+    const cards = await autobots.getOverview({ force: true });
+    const card = cards.find((c) => c.id === 'llmapi');
+    assert.equal(creditsCalls, 2);
+    assert.equal(card.balance.remaining, 8);
+    assert.equal(card.state, 'unknown');
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('LLMAPI persistent 503 leaves the card unknown after exactly two attempts', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.LLMAPI_API_KEY = 'llmapi-test-key';
+  let creditsCalls = 0;
+  const mock = mockFetch((url) => {
+    if (url.endsWith('/v1/credits')) {
+      creditsCalls += 1;
+      return jsonResponse({ error: 'down' }, 503);
+    }
+    return jsonResponse({}, 404);
+  });
+  try {
+    const cards = await autobots.getOverview({ force: true });
+    const card = cards.find((c) => c.id === 'llmapi');
+    assert.equal(creditsCalls, 2);
+    assert.equal(card.state, 'unknown');
+    assert.match(card.note, /503/);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('Sarvam manual balance + LiteLLM MTD in INR, state stays unknown', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  Object.assign(process.env, LITELLM_ENV);
+  process.env.SARVAM_CREDITS_LAST_KNOWN = '499.5';
+  process.env.SARVAM_CREDITS_AS_OF = '2026-12-01';
+  const mock = mockFetch((url) => {
+    if (url.startsWith('https://litellm.test/user/daily/activity')) {
+      return jsonResponse({ results: litellmResults() });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const now = Date.parse('2026-12-12T12:00:00Z');
+    const cards = await autobots.getOverview({ force: true, now });
+    const card = cards.find((c) => c.id === 'sarvam');
+    assert.equal(card.balance.remaining, 499.5);
+    assert.equal(card.balance.unit, 'inr');
+    assert.equal(card.balance.total, null);
+    assert.equal(card.state, 'unknown');
+    assert.match(card.note, /manual balance/);
+    assert.match(card.note, /2026-12-01/);
+    assert.equal(card.mtd.spend, 13);
+    assert.equal(card.mtd.unit, 'inr');
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('daily: LiteLLM model breakdown maps to LLM providers, missing days are zero', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  Object.assign(process.env, LITELLM_ENV);
+  const mock = mockFetch((url) => {
+    if (url.startsWith('https://litellm.test/user/daily/activity')) {
+      return jsonResponse({ results: litellmResults() });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const now = Date.parse('2026-12-12T12:00:00Z');
+    const daily = await autobots.getDaily({ month: '2026-12', now, force: true });
+    assert.equal(daily.month, '2026-12');
+    assert.equal(daily.days.length, 31);
+    assert.equal(daily.providers.llmapi.currency, 'USD');
+    assert.equal(daily.providers.sarvam.currency, 'INR');
+    assert.equal(daily.providers.llmapi.available, true);
+    assert.equal(daily.providers.sarvam.available, true);
+    assert.equal(daily.providers.bedrock.available, false);
+
+    const day1 = daily.days.find((d) => d.date === '2026-12-01');
+    assert.equal(day1.llmapi.spend, 1.25);
+    assert.equal(day1.llmapi.totalTokens, 15);
+    assert.equal(day1.sarvam.spend, 10.5);
+    assert.equal(day1.sarvam.promptTokens, 100);
+    assert.equal(day1.bedrock.spend, 0);
+    const day2 = daily.days.find((d) => d.date === '2026-12-02');
+    assert.deepEqual(day2.llmapi, { spend: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+    const day3 = daily.days.find((d) => d.date === '2026-12-03');
+    assert.equal(day3.sarvam.spend, 2.5);
+    assert.equal(daily.providers.llmapi.totals.spend, 1.25);
+    assert.equal(daily.providers.sarvam.totals.spend, 13);
+
+    const call = mock.calls.find((c) => c.url.startsWith('https://litellm.test/user/daily/activity'));
+    assert.ok(call, 'LiteLLM daily endpoint should be called');
+    assert.match(call.url, /start_date=2026-12-01/);
+    assert.match(call.url, /end_date=2026-12-12/);
+    assert.equal(call.opts.headers.Authorization, 'Bearer litellm-admin-test');
+    assert.equal(JSON.stringify(daily).includes('litellm-admin-test'), false);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('daily: LiteLLM unconfigured returns zeros and 200-style payload', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  process.env.SARVAM_CREDITS_LAST_KNOWN = '10';
+  let calls = 0;
+  const mock = mockFetch(() => { calls += 1; throw new Error('network should not be touched'); });
+  try {
+    const daily = await autobots.getDaily({ month: '2026-12', now: Date.parse('2026-12-12T00:00:00Z'), force: true });
+    assert.equal(calls, 0);
+    assert.equal(daily.providers.llmapi.available, false);
+    assert.match(daily.providers.llmapi.note, /not configured/);
+    assert.equal(daily.days.length, 31);
+    assert.ok(daily.days.every((d) => d.sarvam.spend === 0));
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('daily rejects malformed month', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  await assert.rejects(() => autobots.getDaily({ month: '2026-13' }), /month/);
+  await assert.rejects(() => autobots.getDaily({ month: 'nope' }), /month/);
+});
+
+test('routes: /api/autobots/daily validates month and returns provider series', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  Object.assign(process.env, LITELLM_ENV);
+  const mock = mockFetch((url) => {
+    if (url.startsWith('https://litellm.test/user/daily/activity')) {
+      return jsonResponse({ results: litellmResults() });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  const app = require('../server');
+  const server = app.listen(0);
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await mock.nativeFetch(`${base}/api/autobots/daily?month=2026-12`);
+    assert.equal(res.status, 200);
+    const daily = await res.json();
+    assert.equal(daily.month, '2026-12');
+    assert.equal(daily.days.length, 31);
+    assert.deepEqual(Object.keys(daily.providers).sort(), ['bedrock', 'llmapi', 'sarvam']);
+    assert.equal(JSON.stringify(daily).includes('litellm-admin-test'), false);
+
+    const bad = await mock.nativeFetch(`${base}/api/autobots/daily?month=2026-13`);
+    assert.equal(bad.status, 400);
+    const badBody = await bad.json();
+    assert.match(badBody.error, /month/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    mock.restore();
+    restoreEnv();
+  }
+});
+
 test('routes: overview, debug, and status autobots booleans', async () => {
   fresh();
   const app = require('../server');

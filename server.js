@@ -10,6 +10,9 @@ const path = require('path');
 const { ociConfigured, ociMonthCost, ociComputeMetrics, ociProbe } = require('./oci');
 const autobots = require('./autobots');
 
+// Register the real provider fetchers (T3–T5); tests may register overrides.
+autobots.registerDefaultFetchers();
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -151,6 +154,15 @@ app.get('/api/debug/autobots', async (_req, res) => {
   try {
     res.json(await autobots.debugAutobots());
   } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+app.get('/api/autobots/daily', async (req, res) => {
+  try {
+    res.json(await autobots.getDaily({ month: req.query.month }));
+  } catch (e) {
+    if (/month must be YYYY-MM/.test(e.message)) return res.status(400).json({ error: e.message });
     res.status(502).json({ error: e.message });
   }
 });
