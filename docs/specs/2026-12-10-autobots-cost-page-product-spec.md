@@ -1,6 +1,6 @@
 # Autobots Cost & Usage Page — Product Spec
 
-Status: Draft (awaiting approval)
+Status: Approved (user-approved 2026-12-11 in saved chat)
 Date: 2026-12-10
 Owner: Abhijeet Vyas
 Related: docs/2026-12-10-autobots-cost-page-design.md (discovery + research), docs/plans/2026-12-10-autobots-cost-page.md (earlier plan draft, superseded by this spec chain)
@@ -18,9 +18,9 @@ Secondary: none today. 🔵 Open Question: should the page stay unauthenticated 
 ## 3a. Canonical Provider Set (paid only; SearXNG/self-hosted excluded by rule — not billed)
 | Provider | Bills for | Billing model | P0 data source |
 |---|---|---|---|
-| Sarvam | LLM tokens | Prepaid ₹ credits (non-expiring) | Manual env line (top-up history), P1 live if API confirmed |
+| Sarvam | LLM tokens | Prepaid ₹ credits (non-expiring) | Manual env line (top-up history) — NO balance API exists (confirmed Dec 11); P1 live integration dropped |
 | AWS Bedrock (Ergo) | LLM tokens | Expiring AWS credits + on-demand | Live: Cost Explorer + Billing API |
-| LLMAPI.ai | LLM tokens | Prepaid (details via probe) | Live via LiteLLM spend logs (routes through gateway) |
+| LLMAPI.ai | LLM tokens | Prepaid (mode may be prepaid/payg/subscription/byok per `/v1/credits`) | Live: `GET api.llmapi.ai/v1/credits` (balance + funding mode) + `/v1/me` identity; LiteLLM spend logs for MTD burn (routes through gateway) |
 | Exa | Search | $10/mo recurring credits (expiring portion) | Live: team-credits endpoint |
 | Linkup | Search | $20/mo replenishing balance | Live: balance header |
 | Brave | Search | $5/mo = 2,000 queries/mo quota (reconciled: earlier design-doc line said ~1000 calls — 2,000 is the correct current plan figure per Brave pricing page) | Count-tracked on our side (no quota API) |
@@ -32,7 +32,7 @@ Glossary: **quota** = monthly-replenishing limit (Brave queries, Linkup balance 
 - Primary: manual provider-console logins per month → 0 (baseline: est. 1/provider/week ≈ 28/month, user estimate) within the first full month after release. Verified by self-report.
 - Secondary: time-to-answer "how much credit is left" → < 10s (one dashboard open) from ~15 min (multi-console). Verified: user opens page once.
 - Secondary: over-limit awareness — at least once, a pool crossing 80% is observed flagged on the page before any provider console is checked (first occurrence expected within the first quota cycle).
-- Guardrails: pre-change baseline (index p95 load ×10 via devtools; container RSS after 24h via docker stats) captured and recorded in the engineering spec BEFORE the change ships; post-change values must be within +10% / +50MB of it; dashboard container RSS after 24h ≤ pre-change RSS + 50MB (docker stats); zero secret values present in any API response or rendered HTML (grep check on /api/* responses).
+- Guardrails (simplified 2026-12-11): single user, occasional use — no performance budget. Acceptance is a smoke check: both pages load and render without console errors, and zero secret values appear in any API response or rendered HTML (grep check on /api/* responses).
 
 ## 4a. Done When (user-observable)
 1. Abhijeet opens monitor.appsforlife.app/autobots and, without logging into any provider console, sees for all 7 paid providers a card with spend/usage this month and remaining balance or quota state.
@@ -47,9 +47,10 @@ Glossary: **quota** = monthly-replenishing limit (Brave queries, Linkup balance 
 - Daily consumption chart: spend (normalized to $) by provider per day for the current month, stacked; separate token-usage view for LLM providers.
 - Alert states: ≥80% of quota → warning styling; ≥100% → red/over state, matching existing threshold visuals. AWS credits additionally flagged near expiry.
 - Aggregated stat strip: total MTD spend, total remaining credits, providers near limit.
-- Live data for AWS Bedrock, LLMAPI.ai (via gateway spend logs), Exa, Linkup; count-tracked quota for Brave; manual env lines for Sarvam and TinyFish until their balance APIs are confirmed (probe = P1 trigger).
+- Live data for AWS Bedrock, LLMAPI.ai (`/v1/credits` balance + gateway spend logs for MTD), Exa, Linkup; count-tracked quota for Brave; manual env lines for Sarvam and TinyFish (Sarvam has no balance API — confirmed Dec 11; probe trigger closed, P1 live Sarvam dropped unless provider ships an endpoint).
 ### P1
-- Sarvam live balance integration (once API probed), TinyFish balance integration.
+- TinyFish balance integration (if a balance endpoint is found).
+- ~~Sarvam live balance integration~~ — dropped: no API exists.
 - Burn-rate projection ("credits last N days at current rate").
 ### P2
 - Optional auth on the whole dashboard; email/webhook alert notifications.
@@ -70,6 +71,7 @@ Glossary: **quota** = monthly-replenishing limit (Brave queries, Linkup balance 
 ## 7a. Decision Record
 - Alert thresholds at 80% warning / 100% over, hardcoded to match the existing dashboard's threshold visuals (alternative considered: per-provider configurable — rejected for P0 simplicity; revisit with P1).
 - Currency: NO normalization/FX conversion (alternative considered: static or daily FX rate — rejected by user Dec 10). Each provider displays its native currency: Sarvam in ₹, all others in $ (only Sarvam bills in rupees). Totals strip shows per-currency sums (₹ total, $ total), never a mixed single number.
+- **T8 amendment (2026-12-12, user-confirmed):** the sole exception is Sarvam **MTD display conversion** at fixed **₹90 = $1**, used for the USD MTD roll-up and Inference subtotal. Every such value is marked as an assumption (`assumed @ ₹90/$`). Sarvam's own card and remaining balance remain native ₹; all other balances stay native-currency. This is a fixed display assumption, not live FX.
 - Alerts are dashboard-visual only in P0 (alternative: notifications — deferred to P2 as explicit scope).
 - Index retrofit rides in this change for UI consistency (product benefit: both pages stay one mental model; refactor cost is small since it's CSS extraction, not logic change).
 
@@ -89,6 +91,6 @@ Spec status: product spec PASSED fresh sub-agent review (round 2). User resoluti
   1. **Sarvam balance source**: we can either probe Sarvam's undocumented balance API with your SARVAM_API_KEY (may not exist — balance may be dashboard-only on indus.sarvam.ai), or simply show a manual "₹ credits remaining" line you update when you top up. Which do you prefer / shall we try the probe?
   2. **LLMAPI.ai balance**: unknown whether LLMAPI.ai has a balance/credits endpoint for its prepaid account. OK to probe with the key you'll put in Coolify env, falling back to LiteLLM spend logs (spend-only, no balance)?
 
-Next steps (new session): 1) answer the two questions above; 2) write engineering spec (autobots-engineering-spec) from this spec → fresh spec review; 3) capture pre-change guardrail baselines; 4) worktree implementation (autobots-build-review); 5) provider probes once keys set in Coolify env on monitor-dashboard; 6) build + browser QA (autobots-browser-qa) + review MR.
+Next steps (new session): 1) answer the two questions above; 2) write engineering spec (autobots-engineering-spec) from this spec → fresh spec review; 3) worktree implementation (autobots-build-review); 4) provider probes once keys set in Coolify env on monitor-dashboard; 5) build + browser QA (autobots-browser-qa) + review MR. Note: p95/RSS performance guardrails were dropped 2026-12-11 (single user, occasional use) — do not re-add them.
 
 Artifacts: docs/specs/2026-12-10-autobots-cost-page-product-spec.md (this), docs/2026-12-10-autobots-cost-page-design.md (research + API facts), docs/plans/2026-12-10-autobots-cost-page.md (early plan draft, superseded by spec chain).
