@@ -13,7 +13,9 @@ One page at monitor.appsforlife.app/autobots that shows, for each paid AI provid
 ## 2. Scope
 
 In: one new page + shared theme with index; per-provider cards with 80%/100% states; a daily spend chart for the 3 LLM providers; manual env lines where no API exists.
-Out: per-user attribution, email alerts, dashboard auth (already behind Cloudflare auth), burn-rate projection, direct LiteLLM DB access, FX conversion (native currency only), any LiteLLM routing change.
+Out: per-user attribution, email alerts, dashboard auth (already behind Cloudflare auth), burn-rate projection, direct LiteLLM DB access, any LiteLLM routing change. FX conversion remains out except for the T8 display-only Sarvam MTD amendment below (native currency everywhere else).
+
+**T8 amendment (2026-12-12, user-confirmed):** fixed **₹90 = $1** conversion is permitted only for Sarvam's displayed MTD roll-ups (including the Inference subtotal and USD MTD stat). It is a display assumption, not live FX and not a backend/provider-data change. The conversion must be labelled `assumed @ ₹90/$` wherever those USD values appear. Sarvam's own card, native ₹ MTD, remaining balance, and chart series stay in INR; no other provider or remaining balance is converted.
 
 ## 3. Design
 
@@ -85,12 +87,14 @@ billing truth. The T7 env/README task must surface both prerequisites.
 
 ### 3.5 Page
 
-`autobots.html`: stat strip (separate $ and ₹ MTD/remaining totals + near-limit count), card grid (balance bar with 80/100 coloring, MTD line, as-of note, "not configured" state), stacked daily-spend chart (existing Chart.js 4 CDN pin) with separate USD/INR axes, token toggle, and a plain-text daily summary under the chart. 60s refresh. Nav link from index; `noindex` on both pages.
+`autobots.html`: native-currency stat strip; grouped card grid (Inference / Web search / Other) with inline remaining percentage and no per-card as-of row or progress bar; section MTD subtotals; stacked daily-spend chart (existing Chart.js 4 CDN pin) with separate USD/INR axes; progressive token breakdown (input/cached/output when supplied, total fallback otherwise), multi-select provider filter, cross-provider segment hover highlight, and a plain-text daily summary under the chart. 60s refresh. Nav link from index; `noindex` on both pages.
+
+**T8 amendment (2026-12-12):** the aggregate USD-remaining and Near-limit stat cards are removed. Section subtotals replace the meaningless cross-provider balance sum. Inference = LLMAPI.ai + AWS Bedrock + Sarvam (Sarvam MTD converted for display at the fixed ₹90/$ assumption); Web search = Exa + Linkup + TinyFish (USD; Brave query quota excluded); unknown future providers fall into a neutral Other group. Token mode uses one stacked bar per provider, segmented input/cached/output only when the API actually supplies those fields; otherwise total tokens are shown without inventing a split. Bedrock remains excluded from token mode. Provider filter defaults to all and never refetches.
 
 ### 3.6 Edge cases
 
 - 401/403 → card `unknown` + "auth failed", no retry loop.
-- Currency: Sarvam ₹ shown as-is; $ and ₹ totals stay separate; chart uses separate scales. Implements product §7a (supersedes stale §5/§7 FX wording).
+- Currency: Sarvam ₹ shown as-is on its card and chart series; $ and ₹ totals stay separate; chart uses separate scales. Implements product §7a (supersedes stale §5/§7 FX wording). **T8 amendment:** only Sarvam MTD roll-ups may additionally be displayed in USD at fixed ₹90 = $1 with an `assumed @ ₹90/$` label (see §3.5); remaining balances are never converted.
 - MTD windows in UTC; missing days = 0.
 - LiteLLM DB absent → Sarvam series `unknown` + "spend logs unavailable" banner; rest render.
 
@@ -156,3 +160,5 @@ Auth: resolved Dec 10 — behind Cloudflare auth, no new layer; `noindex` only.
 | Exa remaining-only pools, no inferred totals/state | 2026-12-12 | endpoint reports remaining, not original pool totals; user selected exact remaining amounts with `unknown` state | Exa exposes pool totals/consumption |
 | Linkup `GET /v1/credits/balance` (not a paid search header) | 2026-12-12 | official read-only endpoint returns USD balance; $20 is an eligible top-up cap, not a monthly total/reset | contract change |
 | Brave counter intake via bearer-protected POST | 2026-12-12 | count actual calls at the caller and invalidate the 5-min cache after writes; refresh never increments | Brave ships a usage/quota endpoint |
+| **T8: Sarvam MTD display-only USD conversion at fixed ₹90/$** | 2026-12-12 | User wants a meaningful Inference/USD roll-up; mark the fixed rate as an assumption wherever shown. Amends locked decision #3; card and remaining balances stay native | User supplies live FX requirement or changes the fixed assumption |
+| T8 progressive token breakdown | 2026-12-12 | Show input/cached/output only when real fields exist, otherwise total; never invent a split. One stacked provider bar, multi-select filter, cross-provider segment highlight | LiteLLM exposes a stable cached-token contract |
