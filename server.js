@@ -7,10 +7,27 @@
 
 const express = require('express');
 const path = require('path');
+const crypto = require('crypto');
 const { ociConfigured, ociMonthCost, ociComputeMetrics, ociProbe } = require('./oci');
+const autobots = require('./autobots');
+const bedrock = require('./bedrock');
+const searchProviders = require('./search-providers');
+
+// Register provider fetchers once at boot. Each fetcher stays in its own
+// data-source module (no express imports); an unset env leaves its card
+// configured:false.
+autobots.registerFetcher('bedrock', ({ env, now, probe }) => bedrock.fetchCard({ env, now, probe }));
+searchProviders.registerSearchFetchers(autobots);
+
+// Register the real provider fetchers (T3–T5); tests may register overrides.
+autobots.registerDefaultFetchers();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// JSON only for the internal usage-recording endpoint. Keep the body small;
+// the dashboard's other routes are GET-only.
+app.use('/api/autobots/brave/usage', express.json({ limit: '1kb', strict: true }));
 
 // Free-tier budget: shown as reference lines on the charts (OCI Always Free allotment).
 const FREE_TIER = {
@@ -131,8 +148,77 @@ app.get('/api/status', (_req, res) => {
       cloudflare: Boolean(process.env.CF_API_TOKEN && process.env.CF_ZONE_IDS),
       oci: ociConfigured(),
     },
+    autobots: autobots.statusFlags(),
     freeTier: FREE_TIER,
   });
+});
+
+// Autobots cost/usage page (engineering spec §3.4). All routes degrade to
+// per-provider unknown rather than failing the whole response.
+app.get('/api/autobots/overview', async (req, res) => {
+  try {
+    res.json(await autobots.getOverview({ force: req.query.force === '1' }));
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+// Internal Brave usage intake. The search caller sends one count per recorded
+// Brave API call; dashboard refreshes only read the resulting JSON counter.
+// This endpoint is disabled until AUTOBOTS_USAGE_TOKEN is configured.
+function usageTokenMatches(req, expected) {
+  const match = /^Bearer (.+)$/.exec(req.get('authorization') || '');
+  if (!match) return false;
+  const actual = Buffer.from(match[1]);
+  const wanted = Buffer.from(expected);
+  return actual.length === wanted.length && crypto.timingSafeEqual(actual, wanted);
+}
+
+app.post('/api/autobots/brave/usage', async (req, res) => {
+  const token = process.env.AUTOBOTS_USAGE_TOKEN;
+  if (!token) return res.status(503).json({ error: 'Brave usage intake not configured' });
+  if (!usageTokenMatches(req, token)) return res.status(401).json({ error: 'unauthorized' });
+  const count = req.body && req.body.count === undefined ? 1 : req.body && req.body.count;
+  if (!Number.isInteger(count) || count < 1 || count > 1000) {
+    return res.status(400).json({ error: 'count must be an integer from 1 to 1000' });
+  }
+  try {
+    // Validate quota before mutating the counter; a bad quota config must not
+    // record a call and then fail while constructing the response.
+    const total = searchProviders.braveQuota(process.env);
+    const now = new Date();
+    const used = await searchProviders.recordBraveCall({ env: process.env, now, count });
+    autobots.invalidateOverviewCache();
+    const month = searchProviders.monthKey(now);
+    res.json({ month, used, total });
+  } catch (e) {
+    if (e && e.code === 'NOT_CONFIGURED') return res.status(503).json({ error: 'Brave not configured' });
+    res.status(500).json({ error: e.message || 'failed to record Brave usage' });
+  }
+});
+
+app.get('/api/debug/autobots', async (_req, res) => {
+  try {
+    res.json(await autobots.debugAutobots());
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+app.get('/api/autobots/daily', async (req, res) => {
+  try {
+    res.json(await autobots.getDaily({
+      month: req.query.month,
+      force: req.query.force === '1',
+    }));
+  } catch (e) {
+    if (/month must be YYYY-MM/.test(e.message)) return res.status(400).json({ error: e.message });
+    res.status(502).json({ error: e.message });
+  }
+});
+
+app.get('/autobots', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'autobots.html'));
 });
 
 app.get('/api/coolify/resources', async (req, res) => {
@@ -318,6 +404,10 @@ app.get('/api/debug/oci', async (_req, res) => {
 // Keep unexpected async failures visible in container logs instead of dying silently.
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && (e.stack || e.message || e)));
 
-app.listen(PORT, () => {
-  console.log(`monitor-dashboard listening on :${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`monitor-dashboard listening on :${PORT}`);
+  });
+}
+
+module.exports = app;

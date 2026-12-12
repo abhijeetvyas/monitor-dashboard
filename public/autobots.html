@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <title>Autobots Costs — AppsForLife</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <link rel="stylesheet" href="/theme.css" />
+  <link rel="stylesheet" href="/autobots.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header>
+    <div class="brand">
+      <div class="logo" aria-hidden="true"></div>
+      <div>
+        <h1>Autobots Costs</h1>
+        <div class="sub">Provider usage · month to date</div>
+      </div>
+    </div>
+    <nav class="page-nav" aria-label="Dashboard pages">
+      <a href="/">Infrastructure</a>
+      <a href="/autobots" aria-current="page">Autobots</a>
+    </nav>
+    <div class="live" id="live"><span class="dot" aria-hidden="true"></span><span id="live-text">connecting…</span></div>
+  </header>
+
+  <main class="wrap" id="main">
+    <section class="stats" aria-label="Cost and usage summary">
+      <article class="card stat">
+        <div class="stat-label"><span>USD month-to-date</span><span class="tag">spend</span></div>
+        <div class="stat-value" id="stat-usd-mtd">—</div>
+        <div class="stat-note" id="stat-usd-mtd-note">loading…</div>
+      </article>
+      <article class="card stat">
+        <div class="stat-label"><span>INR month-to-date</span><span class="tag">spend</span></div>
+        <div class="stat-value" id="stat-inr-mtd">—</div>
+        <div class="stat-note" id="stat-inr-mtd-note">loading…</div>
+      </article>
+      <article class="card stat">
+        <div class="stat-label"><span>INR remaining</span><span class="tag">balance</span></div>
+        <div class="stat-value" id="stat-inr-remaining">—</div>
+        <div class="stat-note" id="stat-inr-remaining-note">loading…</div>
+      </article>
+    </section>
+
+    <section aria-labelledby="providers-heading">
+      <div class="section-head">
+        <h2 id="providers-heading">Providers</h2>
+        <button class="ghost-button" id="refresh-now" type="button">Refresh now</button>
+      </div>
+      <div class="provider-groups" id="provider-grid" aria-live="polite">
+        <p class="loading-note">Loading provider balances…</p>
+      </div>
+    </section>
+
+    <section class="card daily-card" aria-labelledby="daily-heading">
+      <div class="daily-head">
+        <div>
+          <h2 id="daily-heading">Daily spend</h2>
+          <p class="note" id="chart-mode-note">Native currency per series. USD on the left; INR on the right.</p>
+        </div>
+        <div class="metric-switch" role="group" aria-label="Chart metric">
+          <button type="button" data-metric="spend" aria-pressed="true" class="active">Spend</button>
+          <button type="button" data-metric="tokens" aria-pressed="false">Tokens</button>
+        </div>
+      </div>
+      <fieldset class="provider-filter" id="provider-filter">
+        <legend>Provider filter</legend>
+        <div class="provider-filter-options" id="provider-filter-options">
+          <button class="ghost-button" id="provider-filter-all" type="button">All</button>
+          <button class="ghost-button" id="provider-filter-none" type="button">None</button>
+          <span class="loading-note">Loading providers…</span>
+        </div>
+      </fieldset>
+      <p class="chart-month" id="chart-month"></p>
+      <div class="chart-wrap daily-chart-wrap">
+        <canvas id="daily-chart" role="img" aria-label="Daily spend by LLM provider; values also appear in the daily summary below">Daily provider spend chart</canvas>
+      </div>
+      <div class="warn-inline" id="source-banner" role="status" hidden></div>
+      <details class="daily-summary-wrap" open>
+        <summary>Daily summary</summary>
+        <ol class="daily-summary" id="daily-summary"></ol>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <span><i class="on" aria-hidden="true"></i>provider balances · native currency</span>
+    <span>daily spend · LiteLLM + AWS Cost Explorer</span>
+    <span>auto-refresh 60s</span>
+  </footer>
+
+  <script src="/autobots-app.js"></script>
+</body>
+</html>
