@@ -9,6 +9,10 @@ const express = require('express');
 const path = require('path');
 const { ociConfigured, ociMonthCost, ociComputeMetrics, ociProbe } = require('./oci');
 const autobots = require('./autobots');
+const bedrock = require('./bedrock');
+
+// T4: AWS Bedrock (Ergo) card — Cost Explorer credits + MTD spend.
+autobots.registerFetcher('bedrock', ({ env, now, probe }) => bedrock.fetchCard({ env, now, probe }));
 
 const app = express();
 const PORT = process.env.PORT || 3000;
