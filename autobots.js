@@ -180,6 +180,14 @@ async function getOverview({ force = false, now = Date.now() } = {}) {
   return cards;
 }
 
+// Force the next overview request to fetch fresh provider data (used after a
+// Brave call is recorded, so the visible counter is not stale for 5 minutes).
+function invalidateOverviewCache() {
+  const hadData = Boolean(overviewCache.data);
+  overviewCache = { t: 0, data: null };
+  return hadData;
+}
+
 async function debugAutobots({ now = Date.now() } = {}) {
   const entries = await Promise.all(
     PROVIDERS.map(async (provider) => {
@@ -225,4 +233,5 @@ module.exports = {
   getOverview,
   debugAutobots,
   resetForTests,
+  invalidateOverviewCache,
 };
