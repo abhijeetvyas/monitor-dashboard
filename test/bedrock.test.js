@@ -165,6 +165,114 @@ test('probe mode issues both CE calls and returns probeOnly (debug reachability)
   assert.equal(calls.length, 2);
 });
 
+test('fetchDailySpend returns Bedrock daily UnblendedCost and no token series', withEnv(async () => {
+  const { factory, calls } = fakeClient({
+    ergoSpendByDay: [['2026-12-01', 1.25], ['2026-12-02', 0.75]],
+  });
+  bedrock.setClientFactory(factory);
+  const daily = await bedrock.fetchDailySpend({
+    env: process.env,
+    startDate: '2026-12-01',
+    endDate: '2026-12-02',
+  });
+  assert.equal(daily.available, true);
+  assert.equal(daily.tokensAvailable, false);
+  assert.deepEqual(daily.days, [
+    { date: '2026-12-01', spend: 1.25 },
+    { date: '2026-12-02', spend: 0.75 },
+  ]);
+  const spendCall = calls.find((call) => call.Granularity === 'DAILY');
+  assert.ok(spendCall, 'daily must be a DAILY CE request');
+  assert.equal(spendCall.TimePeriod.Start, '2026-12-01');
+  assert.equal(spendCall.TimePeriod.End, '2026-12-03', 'CE end is exclusive');
+  assert.deepEqual(spendCall.Filter.Dimensions.Values, [bedrock.SERVICE_FILTER]);
+  assert.equal(JSON.stringify(daily).includes('test-secret'), false);
+}));
+
+test('daily route merges Bedrock daily spend alongside LiteLLM providers', withEnv(async () => {
+  autobots.registerDefaultFetchers();
+  const { factory } = fakeClient({
+    ergoSpendByDay: [['2026-12-01', 2.5]],
+  });
+  bedrock.setClientFactory(factory);
+  process.env.LITELLM_ADMIN_KEY = 'litellm-test';
+  process.env.LITELLM_BASE_URL = 'https://litellm.test';
+  process.env.SARVAM_CREDITS_LAST_KNOWN = '100';
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    if (String(url).startsWith('https://litellm.test/user/daily/activity')) {
+      return new Response(JSON.stringify({ results: [{
+        date: '2026-12-01',
+        breakdown: { models: {
+          'global.amazon.ergo-1.0': { metrics: { spend: 2, prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } },
+          'sarvam-105b': { metrics: { spend: 10.5, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 } },
+        } },
+      }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  try {
+    const daily = await autobots.getDaily({
+      month: '2026-12',
+      now: Date.parse('2026-12-02T12:00:00Z'),
+      force: true,
+    });
+    const day = daily.days.find((d) => d.date === '2026-12-01');
+    assert.equal(day.bedrock.spend, 2.5, 'CE is authoritative for Bedrock; LiteLLM model rows are not mixed in');
+    assert.equal(daily.providers.bedrock.available, true);
+    assert.equal(daily.providers.bedrock.tokensAvailable, false);
+    assert.equal(daily.providers.bedrock.totals.spend, 2.5);
+    assert.deepEqual(day.bedrock.totalTokens, 0);
+  } finally {
+    global.fetch = originalFetch;
+  }
+}));
+
+test('daily env injection controls Bedrock configuration and fetch window', async () => {
+  let calls = 0;
+  const awsEnv = {
+    AWS_ACCESS_KEY_ID: 'injected-id',
+    AWS_SECRET_ACCESS_KEY: 'injected-secret',
+    AWS_REGION: 'us-east-1',
+  };
+  autobots.setBedrockDailyFetcher(async ({ env, startDate, endDate }) => {
+    calls += 1;
+    assert.equal(env, awsEnv);
+    assert.equal(startDate, '2026-12-01');
+    assert.equal(endDate, '2026-12-02');
+    return {
+      available: true,
+      note: 'injected daily fixture',
+      tokensAvailable: false,
+      days: [{ date: '2026-12-01', spend: 1.25 }],
+    };
+  });
+  try {
+    const configured = await autobots.getDaily({
+      month: '2026-12',
+      now: Date.parse('2026-12-02T12:00:00Z'),
+      force: true,
+      env: awsEnv,
+    });
+    assert.equal(calls, 1);
+    assert.equal(configured.providers.bedrock.available, true);
+    assert.equal(configured.providers.bedrock.note, 'injected daily fixture');
+    assert.equal(configured.days.find((d) => d.date === '2026-12-01').bedrock.spend, 1.25);
+
+    const unconfigured = await autobots.getDaily({
+      month: '2026-12',
+      now: Date.parse('2026-12-02T12:00:00Z'),
+      force: true,
+      env: {},
+    });
+    assert.equal(calls, 1, 'empty injected env must not call the Bedrock daily fetcher');
+    assert.equal(unconfigured.providers.bedrock.available, false);
+    assert.equal(unconfigured.providers.bedrock.note, 'not configured');
+  } finally {
+    autobots.setBedrockDailyFetcher(null);
+  }
+});
+
 test('no secret values in card output', withEnv(async () => {
   const { factory } = fakeClient({ creditsUsed: 1 });
   bedrock.setClientFactory(factory);

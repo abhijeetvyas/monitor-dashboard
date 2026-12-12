@@ -155,9 +155,9 @@ app.get('/api/status', (_req, res) => {
 
 // Autobots cost/usage page (engineering spec §3.4). All routes degrade to
 // per-provider unknown rather than failing the whole response.
-app.get('/api/autobots/overview', async (_req, res) => {
+app.get('/api/autobots/overview', async (req, res) => {
   try {
-    res.json(await autobots.getOverview());
+    res.json(await autobots.getOverview({ force: req.query.force === '1' }));
   } catch (e) {
     res.status(502).json({ error: e.message });
   }
@@ -207,11 +207,18 @@ app.get('/api/debug/autobots', async (_req, res) => {
 
 app.get('/api/autobots/daily', async (req, res) => {
   try {
-    res.json(await autobots.getDaily({ month: req.query.month }));
+    res.json(await autobots.getDaily({
+      month: req.query.month,
+      force: req.query.force === '1',
+    }));
   } catch (e) {
     if (/month must be YYYY-MM/.test(e.message)) return res.status(400).json({ error: e.message });
     res.status(502).json({ error: e.message });
   }
+});
+
+app.get('/autobots', (_req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'autobots.html'));
 });
 
 app.get('/api/coolify/resources', async (req, res) => {

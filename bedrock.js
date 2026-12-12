@@ -142,3 +142,39 @@ module.exports = {
   fetchCard,
   setClientFactory,
 };
+
+async function fetchDailySpend({ env, startDate, endDate } = {}) {
+  if (!(env.AWS_ACCESS_KEY_ID && env.AWS_SECRET_ACCESS_KEY && env.AWS_REGION)) {
+    const e = new Error('AWS_* env vars not set');
+    e.code = 'NOT_CONFIGURED';
+    throw e;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate || '') || !/^\d{4}-\d{2}-\d{2}$/.test(endDate || '')) {
+    throw new Error('daily window requires startDate and endDate (YYYY-MM-DD)');
+  }
+  // Cost Explorer's End is exclusive; the daily route passes inclusive dates.
+  const endExclusive = new Date(`${endDate}T00:00:00Z`);
+  endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+  const ce = await client(env);
+  const rows = await ce.getCostAndUsage({
+    TimePeriod: { Start: startDate, End: endExclusive.toISOString().slice(0, 10) },
+    Granularity: 'DAILY',
+    Metrics: ['UnblendedCost'],
+    Filter: { Dimensions: { Key: 'SERVICE', Values: [SERVICE_FILTER] } },
+  });
+  const byDate = new Map();
+  for (const row of rows) {
+    const date = row && row.TimePeriod && row.TimePeriod.Start;
+    if (typeof date !== 'string') continue;
+    const spend = sumMetric([row], 'UnblendedCost');
+    byDate.set(date, (byDate.get(date) || 0) + spend);
+  }
+  return {
+    available: true,
+    note: 'AWS Cost Explorer daily UnblendedCost; token counts unavailable',
+    tokensAvailable: false,
+    days: [...byDate.entries()].map(([date, spend]) => ({ date, spend: Math.round(spend * 100) / 100 })),
+  };
+}
+
+module.exports.fetchDailySpend = fetchDailySpend;

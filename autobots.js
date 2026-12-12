@@ -73,8 +73,7 @@ function evaluateState(card, now = new Date()) {
 }
 
 // True when every env var the provider needs is absent (not merely falsy-but-set).
-function providerConfigured(id) {
-  const env = process.env;
+function providerConfigured(id, env = process.env) {
   switch (id) {
     case 'llmapi': return Boolean(env.LLMAPI_API_KEY);
     case 'sarvam': return Boolean(env.SARVAM_API_KEY || env.SARVAM_CREDITS_LAST_KNOWN);
@@ -209,6 +208,7 @@ function addMetrics(target, metrics) {
 
 function providerDailyFromResults(results, providerId) {
   const matcher = DAILY_MODEL_MATCHERS[providerId];
+  if (!matcher) return new Map();
   const byDate = new Map();
   for (const row of results || []) {
     if (!row || typeof row.date !== 'string') continue;
@@ -368,6 +368,7 @@ function resetForTests() {
   clearFetchers();
   overviewCache = { t: 0, data: null };
   dailyCache.clear();
+  bedrockDailyFetcher = null;
 }
 
 async function getOverview({ force = false, now = Date.now() } = {}) {
@@ -409,7 +410,6 @@ async function getOverview({ force = false, now = Date.now() } = {}) {
   return cards;
 }
 
-
 // Force the next overview request to fetch fresh provider data (used after a
 // Brave call is recorded, so the visible counter is not stale for 5 minutes).
 function invalidateOverviewCache() {
@@ -427,6 +427,11 @@ const DAILY_PROVIDERS = [
 ];
 const DAILY_TTL_MS = 5 * 60_000;
 const dailyCache = new Map(); // month -> { t, data }
+let bedrockDailyFetcher = null;
+
+function setBedrockDailyFetcher(fn) {
+  bedrockDailyFetcher = typeof fn === 'function' ? fn : null;
+}
 
 function normalizeMonth(month, now) {
   const fallback = isoDay(utcMonthStart(now)).slice(0, 7);
@@ -439,7 +444,7 @@ function normalizeMonth(month, now) {
   return { year, monthIndex, month: `${match[1]}-${match[2]}` };
 }
 
-async function getDaily({ month, now = Date.now(), force = false } = {}) {
+async function getDaily({ month, now = Date.now(), force = false, env = process.env } = {}) {
   const current = new Date(now);
   const normalized = normalizeMonth(month, current);
   const cacheKey = normalized.month;
@@ -470,12 +475,12 @@ async function getDaily({ month, now = Date.now(), force = false } = {}) {
 
   let results = null;
   let litellmError = null;
-  if (litellmConfigured(process.env)) {
+  if (litellmConfigured(env)) {
     try {
       const endDate = normalized.month === isoDay(current).slice(0, 7)
         ? isoDay(current)
         : `${normalized.month}-${String(count).padStart(2, '0')}`;
-      results = await fetchLiteLlmDaily(process.env, {
+      results = await fetchLiteLlmDaily(env, {
         startDate: `${normalized.month}-01`,
         endDate,
       });
@@ -484,12 +489,45 @@ async function getDaily({ month, now = Date.now(), force = false } = {}) {
     }
   }
 
+  // Bedrock spend comes from Cost Explorer, not the LiteLLM model breakdown:
+  // the gateway view is not the billing source of truth for Bedrock.
+  let bedrockDaily = null;
+  let bedrockError = null;
+  if (providerConfigured('bedrock', env)) {
+    try {
+      const endDate = normalized.month === isoDay(current).slice(0, 7)
+        ? isoDay(current)
+        : `${normalized.month}-${String(count).padStart(2, '0')}`;
+      const fetcher = bedrockDailyFetcher || require('./bedrock').fetchDailySpend;
+      bedrockDaily = await fetcher({
+        env,
+        startDate: `${normalized.month}-01`,
+        endDate,
+      });
+    } catch (e) {
+      bedrockError = e;
+    }
+  }
+
   for (const provider of DAILY_PROVIDERS) {
     if (provider.id === 'bedrock') {
-      providers[provider.id].note = 'awaiting Bedrock fetcher (T4)';
+      if (!providerConfigured('bedrock', env)) continue;
+      if (bedrockError) {
+        providers[provider.id].note = `Bedrock daily spend unavailable: ${bedrockError.message}`;
+        continue;
+      }
+      providers[provider.id].available = true;
+      providers[provider.id].note = bedrockDaily.note || 'AWS Cost Explorer daily spend';
+      providers[provider.id].tokensAvailable = false;
+      for (const point of bedrockDaily.days || []) {
+        const day = byDate.get(point.date);
+        if (!day) continue;
+        day.bedrock.spend = point.spend;
+        providers[provider.id].totals.spend += point.spend;
+      }
       continue;
     }
-    if (!litellmConfigured(process.env)) continue;
+    if (!litellmConfigured(env)) continue;
     if (litellmError) {
       providers[provider.id].note = `spend logs unavailable: ${litellmError}`;
       continue;
@@ -557,4 +595,5 @@ module.exports = {
   debugAutobots,
   resetForTests,
   invalidateOverviewCache,
+  setBedrockDailyFetcher,
 };
