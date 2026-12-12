@@ -8,6 +8,7 @@
 const express = require('express');
 const path = require('path');
 const { ociConfigured, ociMonthCost, ociComputeMetrics, ociProbe } = require('./oci');
+const autobots = require('./autobots');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -131,8 +132,27 @@ app.get('/api/status', (_req, res) => {
       cloudflare: Boolean(process.env.CF_API_TOKEN && process.env.CF_ZONE_IDS),
       oci: ociConfigured(),
     },
+    autobots: autobots.statusFlags(),
     freeTier: FREE_TIER,
   });
+});
+
+// Autobots cost/usage page (engineering spec §3.4). All routes degrade to
+// per-provider unknown rather than failing the whole response.
+app.get('/api/autobots/overview', async (_req, res) => {
+  try {
+    res.json(await autobots.getOverview());
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
+});
+
+app.get('/api/debug/autobots', async (_req, res) => {
+  try {
+    res.json(await autobots.debugAutobots());
+  } catch (e) {
+    res.status(502).json({ error: e.message });
+  }
 });
 
 app.get('/api/coolify/resources', async (req, res) => {
@@ -318,6 +338,10 @@ app.get('/api/debug/oci', async (_req, res) => {
 // Keep unexpected async failures visible in container logs instead of dying silently.
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e && (e.stack || e.message || e)));
 
-app.listen(PORT, () => {
-  console.log(`monitor-dashboard listening on :${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`monitor-dashboard listening on :${PORT}`);
+  });
+}
+
+module.exports = app;
