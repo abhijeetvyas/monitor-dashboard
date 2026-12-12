@@ -435,6 +435,90 @@ test('daily: LiteLLM model breakdown maps to LLM providers, missing days are zer
   }
 });
 
+test('daily: LiteLLM cache-read metrics become a real token breakdown when supplied', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  Object.assign(process.env, LITELLM_ENV);
+  const mock = mockFetch((url) => {
+    if (url.startsWith('https://litellm.test/user/daily/activity')) {
+      return jsonResponse({
+        results: [{
+          date: '2026-12-01',
+          metrics: { spend: 1, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, cache_read_input_tokens: 40 },
+          breakdown: {
+            models: {
+              'sarvam-105b': {
+                metrics: { spend: 1, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, cache_read_input_tokens: 40 },
+              },
+            },
+          },
+        }],
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const daily = await autobots.getDaily({ month: '2026-12', now: Date.parse('2026-12-12T12:00:00Z'), force: true });
+    const point = daily.days.find((d) => d.date === '2026-12-01').sarvam;
+    // LiteLLM prompt_tokens includes cache-hit input; split it once, not twice.
+    assert.equal(point.inputTokens, 60);
+    assert.equal(point.cachedTokens, 40);
+    assert.equal(point.outputTokens, 50);
+    assert.equal(point.totalTokens, 150);
+    assert.equal(daily.providers.sarvam.totals.inputTokens, 60);
+    assert.equal(daily.providers.sarvam.totals.cachedTokens, 40);
+    assert.equal(daily.providers.sarvam.totals.outputTokens, 50);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
+test('daily: unmatched models and split-less rows do not create fake provider activity or block splits', async () => {
+  fresh();
+  autobots.registerDefaultFetchers();
+  Object.assign(process.env, LITELLM_ENV);
+  const mock = mockFetch((url) => {
+    if (url.startsWith('https://litellm.test/user/daily/activity')) {
+      return jsonResponse({
+        results: [
+          {
+            date: '2026-12-01',
+            metrics: { spend: 0 },
+            breakdown: { models: { 'unrelated-model': { metrics: { spend: 9, prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } } } },
+          },
+          {
+            date: '2026-12-02',
+            metrics: { spend: 1 },
+            breakdown: {
+              models: {
+                'sarvam-105b': { metrics: { spend: 1, prompt_tokens: 100, completion_tokens: 50, total_tokens: 150, cache_read_input_tokens: 40 } },
+              },
+            },
+          },
+        ],
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  });
+  try {
+    const daily = await autobots.getDaily({ month: '2026-12', now: Date.parse('2026-12-12T12:00:00Z'), force: true });
+    const day1 = daily.days.find((d) => d.date === '2026-12-01');
+    assert.deepEqual(day1.sarvam, { spend: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+    assert.equal(day1.sarvam.inputTokens, undefined);
+    const day2 = daily.days.find((d) => d.date === '2026-12-02');
+    assert.equal(day2.sarvam.inputTokens, 60);
+    assert.equal(day2.sarvam.cachedTokens, 40);
+    assert.equal(day2.sarvam.outputTokens, 50);
+    assert.equal(daily.providers.sarvam.totals.inputTokens, 60);
+    assert.equal(daily.providers.sarvam.totals.cachedTokens, 40);
+    assert.equal(daily.providers.sarvam.totals.outputTokens, 50);
+  } finally {
+    mock.restore();
+    restoreEnv();
+  }
+});
+
 test('daily: LiteLLM unconfigured returns zeros and 200-style payload', async () => {
   fresh();
   autobots.registerDefaultFetchers();

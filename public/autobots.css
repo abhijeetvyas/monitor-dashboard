@@ -29,6 +29,12 @@
 .ghost-button:hover,
 .metric-switch button:hover { color: var(--ink); border-color: var(--border-strong); }
 
+.provider-groups { display: grid; gap: 18px; }
+.provider-group { min-width: 0; }
+.provider-group-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0 2px 9px; }
+.provider-group-head h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+.group-subtotal { margin: 0; color: var(--faint); font: 11px/1.4 var(--mono); text-align: right; }
+.provider-group-other .provider-group-head h3 { color: var(--faint); }
 .provider-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .provider-card { display: flex; flex-direction: column; min-height: 250px; }
 .provider-card.is-unconfigured { min-height: 150px; opacity: .7; }
@@ -52,16 +58,11 @@
   font-size: 26px; font-weight: 600; letter-spacing: -.03em; overflow-wrap: anywhere;
 }
 .provider-primary span { color: var(--muted); font-size: 11.5px; margin-top: 3px; }
+.provider-primary span.state-warning { color: var(--red-soft); }
+.provider-primary span.state-over { color: var(--red); }
 .provider-empty { color: var(--muted); font-size: 12px; margin: 16px 0 0; }
 
-.usage { margin-top: 16px; }
-.usage-labels { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 11px; }
-.usage-labels span:last-child { font-family: var(--mono); color: var(--ink); flex: none; }
-.usage-bar { height: 4px; background: rgba(255,255,255,.08); border-radius: 3px; margin-top: 7px; overflow: hidden; }
-.usage-fill { height: 100%; width: 0; background: var(--grey-b); border-radius: 3px; }
-.usage-fill.state-warning { background: var(--red-soft); }
-.usage-fill.state-over { background: var(--red); }
-.provider-meta { display: flex; gap: 24px; margin: 18px 0 0; }
+.provider-note { color: var(--faint); font-size: 11px; line-height: 1.45; margin: auto 0 0; padding-top: 14px; overflow-wrap: anywhere; }
 .provider-meta div { min-width: 0; }
 .provider-meta dt { color: var(--faint); font-size: 10px; text-transform: uppercase; letter-spacing: .07em; }
 .provider-meta dd { margin: 3px 0 0; font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -75,6 +76,14 @@
 .metric-switch button { border: 0; background: transparent; padding: 6px 11px; }
 .metric-switch button.active { background: rgba(255,255,255,.1); color: var(--ink); }
 .chart-month { color: var(--faint); font: 11px var(--mono); margin: 0 0 6px; }
+.provider-filter { min-width: 0; margin: 12px 0; padding: 0; border: 0; }
+.provider-filter legend { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: .08em; padding: 0; margin-bottom: 7px; }
+.provider-filter .ghost-button { padding: 4px 9px; font-size: 10px; }
+.provider-filter-options { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.provider-filter-option { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--border); border-radius: 999px; padding: 5px 9px; color: var(--muted); font: 11px var(--mono); cursor: pointer; }
+.provider-filter-option:has(input:checked) { color: var(--ink); border-color: var(--border-strong); background: rgba(255,255,255,.05); }
+.provider-filter-option input { width: 13px; height: 13px; margin: 0; accent-color: var(--grey-a); }
+.provider-filter-option input:focus-visible { outline: 2px solid var(--grey-a); outline-offset: 2px; }
 .daily-chart-wrap { height: 280px; }
 .daily-summary-wrap { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
 .daily-summary-wrap summary { cursor: pointer; color: var(--muted); font-size: 12px; width: fit-content; }
@@ -105,7 +114,7 @@
   .provider-card { padding: 14px; }
   .provider-primary strong { font-size: 24px; }
   .provider-head { flex-direction: column; }
-  .usage-labels { flex-direction: column; gap: 2px; }
+  .group-subtotal { max-width: 65%; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

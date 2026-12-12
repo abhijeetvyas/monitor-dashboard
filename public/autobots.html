@@ -34,11 +34,6 @@
         <div class="stat-note" id="stat-usd-mtd-note">loading…</div>
       </article>
       <article class="card stat">
-        <div class="stat-label"><span>USD remaining</span><span class="tag">balance</span></div>
-        <div class="stat-value" id="stat-usd-remaining">—</div>
-        <div class="stat-note" id="stat-usd-remaining-note">loading…</div>
-      </article>
-      <article class="card stat">
         <div class="stat-label"><span>INR month-to-date</span><span class="tag">spend</span></div>
         <div class="stat-value" id="stat-inr-mtd">—</div>
         <div class="stat-note" id="stat-inr-mtd-note">loading…</div>
@@ -48,11 +43,6 @@
         <div class="stat-value" id="stat-inr-remaining">—</div>
         <div class="stat-note" id="stat-inr-remaining-note">loading…</div>
       </article>
-      <article class="card stat">
-        <div class="stat-label"><span>Near limit</span><span class="tag">80%+</span></div>
-        <div class="stat-value" id="stat-near-limit">—</div>
-        <div class="stat-note" id="stat-near-note">loading…</div>
-      </article>
     </section>
 
     <section aria-labelledby="providers-heading">
@@ -60,7 +50,7 @@
         <h2 id="providers-heading">Providers</h2>
         <button class="ghost-button" id="refresh-now" type="button">Refresh now</button>
       </div>
-      <div class="provider-grid" id="provider-grid" aria-live="polite">
+      <div class="provider-groups" id="provider-grid" aria-live="polite">
         <p class="loading-note">Loading provider balances…</p>
       </div>
     </section>
@@ -76,6 +66,14 @@
           <button type="button" data-metric="tokens" aria-pressed="false">Tokens</button>
         </div>
       </div>
+      <fieldset class="provider-filter" id="provider-filter">
+        <legend>Provider filter</legend>
+        <div class="provider-filter-options" id="provider-filter-options">
+          <button class="ghost-button" id="provider-filter-all" type="button">All</button>
+          <button class="ghost-button" id="provider-filter-none" type="button">None</button>
+          <span class="loading-note">Loading providers…</span>
+        </div>
+      </fieldset>
       <p class="chart-month" id="chart-month"></p>
       <div class="chart-wrap daily-chart-wrap">
         <canvas id="daily-chart" role="img" aria-label="Daily spend by LLM provider; values also appear in the daily summary below">Daily provider spend chart</canvas>

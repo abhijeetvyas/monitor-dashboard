@@ -18,6 +18,17 @@
     { id: 'sarvam', label: 'Sarvam', color: '#a1a1aa' },
     { id: 'bedrock', label: 'AWS Bedrock (Ergo)', color: '#6a6a72' },
   ];
+  const INR_PER_USD = 90;
+  const GROUPS = [
+    { id: 'inference', label: 'Inference', providerIds: ['llmapi', 'bedrock', 'sarvam'] },
+    { id: 'web-search', label: 'Web search', providerIds: ['exa', 'linkup', 'brave', 'tinyfish'] },
+  ];
+  const TOKEN_SEGMENT_COLORS = {
+    input: '#e4e4e7',
+    cached: '#8e8e96',
+    output: '#52525b',
+  };
+  const TOKEN_SEGMENT_LABELS = { input: 'input', cached: 'cached input', output: 'output' };
   const STATE_LABELS = {
     warning: 'Warning · 80%+ used',
     over: 'Limit reached',
@@ -27,12 +38,6 @@
 
   function finite(value) {
     return typeof value === 'number' && Number.isFinite(value);
-  }
-
-  function currencySymbol(currency) {
-    if (currency === 'USD') return '$';
-    if (currency === 'INR') return '₹';
-    return '';
   }
 
   function formatMoney(value, currency) {
@@ -75,14 +80,19 @@
     return STATE_LABELS.unknown;
   }
 
-  // Totals are deliberately per-currency. Query quotas and manual non-USD
-  // amounts are excluded rather than being converted or mislabeled as money.
+  // Totals stay native per currency, with one deliberate T8 exception: Sarvam
+  // MTD is also shown in USD at the user-confirmed fixed ₹90/$ assumption.
+  // Remaining balances are NEVER converted. Query quotas are excluded.
   function summarizeCards(cards) {
     const totals = {
       USD: { mtd: 0, remaining: 0, mtdCount: 0, remainingCount: 0 },
       INR: { mtd: 0, remaining: 0, mtdCount: 0, remainingCount: 0 },
       nearLimit: 0,
       nearLimitIds: [],
+      inrPerUsd: INR_PER_USD,
+      sarvamMtdInr: 0,
+      sarvamMtdUsd: 0,
+      sarvamConverted: false,
     };
     for (const card of cards || []) {
       if (!card || !card.configured) continue;
@@ -97,6 +107,14 @@
         bucket.mtd += mtd.spend;
         bucket.mtdCount += 1;
       }
+      if (card.id === 'sarvam' && mtdCurrency === 'INR' && finite(mtd.spend)) {
+        const usd = mtd.spend / INR_PER_USD;
+        totals.sarvamMtdInr += mtd.spend;
+        totals.sarvamMtdUsd += usd;
+        totals.sarvamConverted = true;
+        totals.USD.mtd += usd;
+        totals.USD.mtdCount += 1;
+      }
       const balance = card.balance || {};
       const balanceCurrency = String(card.currency || '').toUpperCase();
       const balanceBucket = totals[balanceCurrency];
@@ -110,6 +128,59 @@
       }
     }
     return totals;
+  }
+
+  function groupSubtotal(groupId, cards) {
+    if (groupId === 'other') {
+      return { currency: 'USD', amount: null, count: 0, sarvamConverted: false, inrPerUsd: INR_PER_USD };
+    }
+    const eligible = groupId === 'inference'
+      ? cards.filter((card) => card.id === 'llmapi' || card.id === 'bedrock' || card.id === 'sarvam')
+      : cards.filter((card) => card.id === 'exa' || card.id === 'linkup' || card.id === 'tinyfish');
+    let amount = 0;
+    let count = 0;
+    let sarvamConverted = false;
+    for (const card of eligible) {
+      if (!card.configured) continue;
+      const spend = card.mtd && card.mtd.spend;
+      if (!finite(spend)) continue;
+      const currency = String(card.mtd.unit || card.currency || '').toUpperCase();
+      if (currency === 'USD') {
+        amount += spend;
+        count += 1;
+      } else if (groupId === 'inference' && card.id === 'sarvam' && currency === 'INR') {
+        amount += spend / INR_PER_USD;
+        count += 1;
+        sarvamConverted = true;
+      }
+    }
+    return {
+      currency: 'USD',
+      amount: count ? amount : null,
+      count,
+      sarvamConverted,
+      inrPerUsd: INR_PER_USD,
+    };
+  }
+
+  function groupProviders(cards) {
+    const byId = new Map((cards || []).map((card) => [card.id, card]));
+    const groups = GROUPS.map((group) => {
+      const members = group.providerIds.map((id) => byId.get(id)).filter(Boolean);
+      return { ...group, cards: members, subtotal: groupSubtotal(group.id, members) };
+    });
+    const known = new Set(GROUPS.flatMap((group) => group.providerIds));
+    const otherCards = (cards || []).filter((card) => card && !known.has(card.id));
+    if (otherCards.length) {
+      groups.push({
+        id: 'other',
+        label: 'Other',
+        providerIds: [],
+        cards: otherCards,
+        subtotal: groupSubtotal('other', otherCards),
+      });
+    }
+    return groups;
   }
 
   function dateLabel(isoDate) {
@@ -128,30 +199,144 @@
     });
   }
 
-  function dailyChartModel(daily, metric) {
+  function tokenValue(point, names) {
+    if (!point) return null;
+    for (const name of names) {
+      if (finite(point[name])) return point[name];
+    }
+    return null;
+  }
+
+  // Progressive token split: all three components must be real numbers. The
+  // prompt/completion aliases keep the T6 fixture/backend contract compatible.
+  function tokenBreakdown(point) {
+    const input = tokenValue(point, ['inputTokens', 'promptTokens']);
+    const cached = tokenValue(point, ['cachedTokens', 'cacheReadInputTokens']);
+    const output = tokenValue(point, ['outputTokens', 'completionTokens']);
+    const total = tokenValue(point, ['totalTokens']);
+    if (finite(input) && finite(cached) && finite(output)) {
+      return { available: true, input, cached, output };
+    }
+    return { available: false, total: finite(total) ? total : null };
+  }
+
+  function hasTokenActivity(days, providerId) {
+    return days.some((day) => {
+      const point = day && day[providerId];
+      if (!point) return false;
+      if (finite(point.totalTokens) && point.totalTokens > 0) return true;
+      const split = tokenBreakdown(point);
+      return split.available && (split.input > 0 || split.cached > 0 || split.output > 0);
+    });
+  }
+
+  function hasTokenBreakdown(days, providerId) {
+    return days.some((day) => tokenBreakdown(day && day[providerId]).available);
+  }
+
+  function compactNumber(value) {
+    if (!finite(value)) return '—';
+    const abs = Math.abs(value);
+    if (abs >= 1e9) return `${Number((value / 1e9).toFixed(1))}B`;
+    if (abs >= 1e6) return `${Number((value / 1e6).toFixed(1))}M`;
+    if (abs >= 1e3) return `${Number((value / 1e3).toFixed(1))}K`;
+    return formatNumber(value);
+  }
+
+  function colorWithAlpha(hex, alpha) {
+    const normalized = String(hex || '#888888').replace('#', '');
+    const full = normalized.length === 3
+      ? normalized.split('').map((char) => char + char).join('')
+      : normalized.padStart(6, '0').slice(0, 6);
+    const value = Number.parseInt(full, 16);
+    if (!Number.isFinite(value)) return `rgba(136,136,136,${alpha})`;
+    return `rgba(${(value >> 16) & 255},${(value >> 8) & 255},${value & 255},${alpha})`;
+  }
+
+  function applySegmentHighlight(datasets, segment) {
+    return (datasets || []).map((dataset) => {
+      const base = dataset.baseColor || dataset.backgroundColor;
+      if (!segment) return { ...dataset, baseColor: base, backgroundColor: base };
+      if (dataset.segment !== segment) {
+        return { ...dataset, baseColor: base, backgroundColor: colorWithAlpha(base, 0.2) };
+      }
+      return { ...dataset, baseColor: base, backgroundColor: base };
+    });
+  }
+
+  function dailyChartModel(daily, metric, selectedProviderIds) {
     const days = (daily && daily.days) || [];
     const labels = days.map((day) => dateLabel(day.date));
+    const selected = selectedProviderIds === undefined ? null : new Set(selectedProviderIds);
     const datasets = [];
     for (const provider of PROVIDERS) {
       const meta = daily && daily.providers && daily.providers[provider.id];
       if (!meta || !meta.available) continue;
+      if (selected && !selected.has(provider.id)) continue;
       if (metric === 'tokens') {
         // Cost Explorer has spend but no token metrics; never invent tokens.
         if (meta.tokensAvailable === false || provider.id === 'bedrock') continue;
-        datasets.push({
-          id: provider.id,
-          label: provider.label,
-          data: days.map((day) => finite(day[provider.id] && day[provider.id].totalTokens) ? day[provider.id].totalTokens : 0),
-          backgroundColor: provider.color,
-          stack: 'tokens',
-          yAxisID: 'tokens',
-        });
+        if (hasTokenBreakdown(days, provider.id)) {
+          const splits = days.map((day) => tokenBreakdown(day[provider.id]));
+          const hasTotalFallback = splits.some((split) => (
+            !split.available && finite(split.total) && split.total > 0
+          ));
+          for (const segment of ['input', 'cached', 'output']) {
+            const color = TOKEN_SEGMENT_COLORS[segment];
+            datasets.push({
+              id: `${provider.id}:${segment}`,
+              providerId: provider.id,
+              segment,
+              label: `${provider.label} · ${TOKEN_SEGMENT_LABELS[segment]}`,
+              data: splits.map((split) => (split.available ? split[segment] : 0)),
+              backgroundColor: color,
+              baseColor: color,
+              stack: `tokens-${provider.id}`,
+              yAxisID: 'tokens',
+            });
+          }
+          // A provider/day with an active total but no complete split gets a
+          // total-only slice in the same stack; other days keep their real split.
+          if (hasTotalFallback) {
+            datasets.push({
+              id: `${provider.id}:total`,
+              providerId: provider.id,
+              segment: 'total',
+              label: `${provider.label} · total (split unavailable)`,
+              data: splits.map((split) => (
+                !split.available && finite(split.total) && split.total > 0 ? split.total : 0
+              )),
+              backgroundColor: provider.color,
+              baseColor: provider.color,
+              stack: `tokens-${provider.id}`,
+              yAxisID: 'tokens',
+            });
+          }
+        } else {
+          datasets.push({
+            id: provider.id,
+            providerId: provider.id,
+            segment: 'total',
+            label: provider.label,
+            data: days.map((day) => (
+              finite(day[provider.id] && day[provider.id].totalTokens)
+                ? day[provider.id].totalTokens
+                : 0
+            )),
+            backgroundColor: provider.color,
+            baseColor: provider.color,
+            stack: `tokens-${provider.id}`,
+            yAxisID: 'tokens',
+          });
+        }
       } else {
         datasets.push({
           id: provider.id,
+          providerId: provider.id,
           label: provider.label,
           data: days.map((day) => finite(day[provider.id] && day[provider.id].spend) ? day[provider.id].spend : 0),
           backgroundColor: provider.color,
+          baseColor: provider.color,
           stack: String(meta.currency || 'USD').toLowerCase(),
           yAxisID: String(meta.currency || 'USD').toLowerCase(),
           currency: meta.currency,
@@ -161,21 +346,40 @@
     return { labels, datasets };
   }
 
-  function dailySummaryLines(daily, metric) {
+  function dailySummaryLines(daily, metric, selectedProviderIds) {
     const lines = [];
-    for (const day of (daily && daily.days) || []) {
+    const selected = selectedProviderIds === undefined ? null : new Set(selectedProviderIds);
+    const days = (daily && daily.days) || [];
+    const splitProviders = new Set();
+    if (metric === 'tokens') {
+      for (const provider of PROVIDERS) {
+        const meta = daily && daily.providers && daily.providers[provider.id];
+        if (!meta || !meta.available || meta.tokensAvailable === false || provider.id === 'bedrock') continue;
+        if (hasTokenBreakdown(days, provider.id)) splitProviders.add(provider.id);
+      }
+    }
+    for (const day of days) {
       const parts = [];
       for (const provider of PROVIDERS) {
         const meta = daily.providers && daily.providers[provider.id];
         if (!meta || !meta.available) continue;
+        if (selected && !selected.has(provider.id)) continue;
         if (metric === 'tokens') {
           if (meta.tokensAvailable === false || provider.id === 'bedrock') continue;
-          parts.push(`${provider.label} ${formatNumber(day[provider.id].totalTokens)} tokens`);
+          const split = tokenBreakdown(day[provider.id]);
+          if (splitProviders.has(provider.id) && split.available) {
+            parts.push(`${provider.label} ${compactNumber(split.input)} in · ${compactNumber(split.cached)} cached · ${compactNumber(split.output)} out`);
+          } else if (splitProviders.has(provider.id) && split.total === 0) {
+            // The chart renders this zero-activity day as zero in each segment.
+            parts.push(`${provider.label} 0 in · 0 cached · 0 out`);
+          } else {
+            parts.push(`${provider.label} ${compactNumber(split.total)} tokens`);
+          }
         } else {
           parts.push(`${provider.label} ${formatMoney(day[provider.id].spend, meta.currency)}`);
         }
       }
-      lines.push(`${fullDateLabel(day.date)}: ${parts.join(' · ') || 'no spend recorded'}`);
+      lines.push(`${fullDateLabel(day.date)}: ${parts.join(' · ') || (metric === 'tokens' ? 'no token activity' : 'no spend recorded')}`);
     }
     return lines;
   }
@@ -209,6 +413,7 @@
     const article = document.createElement('article');
     article.className = `card provider-card state-${card.state || 'unknown'}${card.configured ? '' : ' is-unconfigured'}`;
     article.setAttribute('aria-labelledby', `provider-${card.id}-name`);
+    article.dataset.providerId = card.id;
 
     const head = document.createElement('div');
     head.className = 'provider-head';
@@ -237,13 +442,17 @@
     const balance = card.balance || {};
     const mtd = card.mtd || {};
     const ratio = usagePercent(balance);
+    const remaining = finite(balance.remaining) ? formatAmount(balance.remaining, balance.unit, card.currency) : null;
+    const remainingRatio = finite(balance.remaining) && finite(balance.total) && balance.total > 0
+      ? Math.max(0, Math.round((balance.remaining / balance.total) * 1000) / 10)
+      : null;
     const primary = document.createElement('div');
     primary.className = 'provider-primary';
     let primaryValue;
     let primaryLabel;
-    if (finite(balance.remaining)) {
-      primaryValue = formatAmount(balance.remaining, balance.unit, card.currency);
-      primaryLabel = 'remaining';
+    if (remaining !== null) {
+      primaryValue = remaining;
+      primaryLabel = remainingRatio === null ? 'remaining' : `${remainingRatio}% left`;
     } else if (finite(mtd.spend)) {
       primaryValue = formatMoney(mtd.spend, card.currency);
       primaryLabel = 'month-to-date spend';
@@ -258,34 +467,11 @@
     value.textContent = primaryValue;
     const label = document.createElement('span');
     label.textContent = primaryLabel;
+    if (remainingRatio !== null) label.className = `state-${card.state || 'unknown'}`;
     primary.append(value, label);
     article.append(primary);
 
-    if (ratio !== null) {
-      const usage = document.createElement('div');
-      usage.className = 'usage';
-      const usageLabels = document.createElement('div');
-      usageLabels.className = 'usage-labels';
-      const amounts = document.createElement('span');
-      amounts.textContent = `${formatAmount(balance.used, balance.unit, card.currency)} used of ${formatAmount(balance.total, balance.unit, card.currency)}`;
-      const pct = document.createElement('span');
-      pct.textContent = `${ratio}%`;
-      usageLabels.append(amounts, pct);
-      const bar = document.createElement('div');
-      bar.className = 'usage-bar';
-      bar.setAttribute('role', 'progressbar');
-      bar.setAttribute('aria-label', `${card.label} usage`);
-      bar.setAttribute('aria-valuemin', '0');
-      bar.setAttribute('aria-valuemax', '100');
-      bar.setAttribute('aria-valuenow', String(Math.min(100, ratio)));
-      bar.setAttribute('aria-valuetext', `${ratio}% used, ${stateLabel(card)}`);
-      const fill = document.createElement('div');
-      fill.className = `usage-fill state-${card.state || 'unknown'}`;
-      fill.style.width = `${Math.max(0, Math.min(100, ratio))}%`;
-      bar.append(fill);
-      usage.append(usageLabels, bar);
-      article.append(usage);
-    } else {
+    if (ratio === null) {
       const noRatio = document.createElement('p');
       noRatio.className = 'provider-note';
       noRatio.textContent = 'Remaining balance only; usage percentage unavailable.';
@@ -300,16 +486,16 @@
     const mtdValue = document.createElement('dd');
     mtdValue.textContent = formatMoney(mtd.spend, card.currency);
     mtdWrap.append(mtdLabel, mtdValue);
-    const asOfWrap = document.createElement('div');
-    const asOfLabel = document.createElement('dt');
-    asOfLabel.textContent = 'As of';
-    const asOfValue = document.createElement('dd');
-    asOfValue.textContent = formatAsOf(card.asOf);
-    asOfWrap.append(asOfLabel, asOfValue);
-    meta.append(mtdWrap, asOfWrap);
+    meta.append(mtdWrap);
     article.append(meta);
 
     const noteText = sourceNote(card);
+    if (card.id === 'sarvam') {
+      const fxNote = document.createElement('p');
+      fxNote.className = 'provider-note';
+      fxNote.textContent = 'MTD stays ₹ here; USD roll-ups assumed @ ₹90/$.';
+      article.append(fxNote);
+    }
     if (noteText) {
       const note = document.createElement('p');
       note.className = 'provider-note';
@@ -319,32 +505,167 @@
     return article;
   }
 
+  function renderGroupSubtotal(subtotal, groupId) {
+    const node = document.createElement('p');
+    node.className = 'group-subtotal';
+    if (groupId === 'other' || subtotal.amount === null) {
+      node.textContent = 'MTD subtotal unavailable';
+      return node;
+    }
+    const parts = [`${formatMoney(subtotal.amount, 'USD')} MTD`];
+    if (subtotal.sarvamConverted) {
+      parts.push(`Sarvam assumed @ ₹${subtotal.inrPerUsd}/$`);
+    }
+    if (groupId === 'web-search') parts.push('Brave query quota excluded');
+    node.textContent = parts.join(' · ');
+    return node;
+  }
+
   function renderProviders(cards) {
     const grid = el('provider-grid');
     if (!grid) return;
     grid.replaceChildren();
-    for (const card of cards || []) grid.append(makeProviderCard(card));
+    for (const group of groupProviders(cards)) {
+      const section = document.createElement('section');
+      section.className = `provider-group${group.id === 'other' ? ' provider-group-other' : ''}`;
+      section.dataset.groupId = group.id;
+      section.setAttribute('aria-labelledby', `provider-group-${group.id}-heading`);
+
+      const head = document.createElement('div');
+      head.className = 'provider-group-head';
+      const heading = document.createElement('h3');
+      heading.id = `provider-group-${group.id}-heading`;
+      heading.textContent = group.label;
+      head.append(heading, renderGroupSubtotal(group.subtotal, group.id));
+      section.append(head);
+
+      const cardsGrid = document.createElement('div');
+      cardsGrid.className = 'provider-grid';
+      for (const card of group.cards) cardsGrid.append(makeProviderCard(card));
+      section.append(cardsGrid);
+      grid.append(section);
+    }
   }
 
   function renderTotals(cards) {
     const totals = summarizeCards(cards);
     text('stat-usd-mtd', formatMoney(totals.USD.mtd, 'USD'));
-    text('stat-usd-remaining', formatMoney(totals.USD.remaining, 'USD'));
     text('stat-inr-mtd', formatMoney(totals.INR.mtd, 'INR'));
     text('stat-inr-remaining', formatMoney(totals.INR.remaining, 'INR'));
-    text('stat-near-limit', String(totals.nearLimit));
-    text('stat-usd-mtd-note', totals.USD.mtdCount ? `${totals.USD.mtdCount} sources` : 'no USD spend reported');
-    text('stat-usd-remaining-note', totals.USD.remainingCount ? `${totals.USD.remainingCount} balances · excl. query quotas` : 'no USD balances reported');
+    const usdNote = totals.USD.mtdCount ? `${totals.USD.mtdCount} sources` : 'no USD spend reported';
+    text(
+      'stat-usd-mtd-note',
+      totals.sarvamConverted ? `${usdNote} · incl. Sarvam assumed @ ₹90/$` : usdNote,
+    );
     text('stat-inr-mtd-note', totals.INR.mtdCount ? `${totals.INR.mtdCount} sources` : 'no INR spend reported');
     text('stat-inr-remaining-note', totals.INR.remainingCount ? `${totals.INR.remainingCount} balances` : 'no INR balances reported');
-    text('stat-near-note', totals.nearLimit ? totals.nearLimitIds.join(', ') : 'none at 80% or above');
   }
 
   let dailyState = null;
   let metric = 'spend';
   let chart = null;
   let refreshing = false;
+  let providerFilterKey = '';
+  let hoverSegment = null;
+  const deselectedProviders = new Set();
   const sourceState = { overview: 'connecting', daily: 'connecting' };
+
+  function currentFilterProviderIds() {
+    if (!dailyState) return [];
+    return PROVIDERS.filter((provider) => {
+      const meta = dailyState.providers && dailyState.providers[provider.id];
+      if (!meta || !meta.available) return false;
+      if (metric === 'tokens') {
+        if (meta.tokensAvailable === false || provider.id === 'bedrock') return false;
+        return hasTokenActivity(dailyState.days || [], provider.id);
+      }
+      return true;
+    }).map((provider) => provider.id);
+  }
+
+  function selectedProviderIds() {
+    const available = currentFilterProviderIds();
+    return available.filter((id) => !deselectedProviders.has(id));
+  }
+
+  function reconcileProviderFilter() {
+    const available = currentFilterProviderIds();
+    const key = `${metric}:${available.join(',')}`;
+    const keyChanged = key !== providerFilterKey;
+    providerFilterKey = key;
+    return { available, keyChanged };
+  }
+
+  function setProviderSelected(id, selected) {
+    if (selected) deselectedProviders.delete(id);
+    else deselectedProviders.add(id);
+    renderProviderFilter();
+    renderChart();
+  }
+
+  function renderProviderFilter() {
+    const container = el('provider-filter-options');
+    if (!container) return;
+    const { available, keyChanged } = reconcileProviderFilter();
+    const existingInputs = [...container.querySelectorAll('input[data-provider-filter]')];
+    if (!keyChanged && existingInputs.length === available.length) {
+      for (const input of existingInputs) input.checked = !deselectedProviders.has(input.value);
+      const all = el('provider-filter-all');
+      const none = el('provider-filter-none');
+      if (all) all.disabled = available.length === 0;
+      if (none) none.disabled = available.length === 0;
+      return;
+    }
+    container.replaceChildren();
+    const all = document.createElement('button');
+    all.className = 'ghost-button';
+    all.id = 'provider-filter-all';
+    all.type = 'button';
+    all.textContent = 'All';
+    all.disabled = available.length === 0;
+    all.addEventListener('click', () => {
+      deselectedProviders.clear();
+      renderProviderFilter();
+      renderChart();
+    });
+    const none = document.createElement('button');
+    none.className = 'ghost-button';
+    none.id = 'provider-filter-none';
+    none.type = 'button';
+    none.textContent = 'None';
+    none.disabled = available.length === 0;
+    none.addEventListener('click', () => {
+      for (const id of available) deselectedProviders.add(id);
+      renderProviderFilter();
+      renderChart();
+    });
+    container.append(all, none);
+    for (const id of available) {
+      const provider = PROVIDERS.find((entry) => entry.id === id);
+      const label = document.createElement('label');
+      label.className = 'provider-filter-option';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = id;
+      input.dataset.providerFilter = id;
+      input.checked = !deselectedProviders.has(id);
+      input.addEventListener('change', () => setProviderSelected(id, input.checked));
+      const dot = document.createElement('span');
+      dot.className = 'provider-filter-dot';
+      dot.style.backgroundColor = provider.color;
+      dot.setAttribute('aria-hidden', 'true');
+      const name = document.createElement('span');
+      name.textContent = provider.label;
+      label.append(input, dot, name);
+      container.append(label);
+    }
+    if (!available.length) {
+      const empty = document.createElement('span');
+      empty.className = 'loading-note';
+      empty.textContent = metric === 'tokens' ? 'No token series available.' : 'No daily series available.';
+      container.append(empty);
+    }
+  }
 
   function renderLive() {
     const node = el('live');
@@ -378,6 +699,15 @@
 
   function chartConfig(model) {
     const spend = metric === 'spend';
+    const segmentColor = (dataset) => {
+      const base = dataset.baseColor || dataset.backgroundColor || '#8e8e96';
+      return (context) => {
+        if (spend) return base;
+        const active = hoverSegment;
+        if (!active || (context.dataset && context.dataset.segment === active)) return base;
+        return colorWithAlpha(base, 0.2);
+      };
+    };
     const scales = {
       x: {
         stacked: true,
@@ -419,6 +749,7 @@
         labels: model.labels,
         datasets: model.datasets.map((dataset) => ({
           ...dataset,
+          backgroundColor: segmentColor(dataset),
           borderWidth: 0,
           borderRadius: 2,
           maxBarThickness: 18,
@@ -429,7 +760,51 @@
         maintainAspectRatio: false,
         interaction: { mode: 'index', intersect: false },
         plugins: {
-          legend: { labels: { usePointStyle: true, boxWidth: 8, boxHeight: 8 } },
+          legend: {
+            labels: {
+              usePointStyle: true,
+              boxWidth: 8,
+              boxHeight: 8,
+              ...(spend ? {} : {
+                generateLabels(activeChart) {
+                  const seen = new Set();
+                  const items = [];
+                  activeChart.data.datasets.forEach((dataset, datasetIndex) => {
+                    if (seen.has(dataset.segment)) return;
+                    seen.add(dataset.segment);
+                    items.push({
+                      text: dataset.segment === 'total'
+                        ? 'Total tokens (split unavailable)'
+                        : TOKEN_SEGMENT_LABELS[dataset.segment],
+                      fillStyle: dataset.baseColor || dataset.backgroundColor,
+                      strokeStyle: 'transparent',
+                      lineWidth: 0,
+                      hidden: !activeChart.isDatasetVisible(datasetIndex),
+                      datasetIndex,
+                      segment: dataset.segment,
+                      pointStyle: 'rect',
+                    });
+                  });
+                  return items;
+                },
+              }),
+            },
+            onClick(_event, legendItem, legend) {
+              if (spend) {
+                const index = legendItem.datasetIndex;
+                legend.chart.setDatasetVisibility(index, !legend.chart.isDatasetVisible(index));
+                legend.chart.update();
+                return;
+              }
+              const segment = legend.chart.data.datasets[legendItem.datasetIndex]?.segment;
+              const indices = legend.chart.data.datasets
+                .map((dataset, index) => (dataset.segment === segment ? index : -1))
+                .filter((index) => index >= 0);
+              const show = !indices.some((index) => legend.chart.isDatasetVisible(index));
+              for (const index of indices) legend.chart.setDatasetVisibility(index, show);
+              legend.chart.update();
+            },
+          },
           tooltip: {
             backgroundColor: '#1a1a1d',
             borderColor: 'rgba(255,255,255,.12)',
@@ -440,6 +815,9 @@
             boxWidth: 8,
             boxHeight: 8,
             usePointStyle: true,
+            filter(item) {
+              return spend || Math.abs(item.parsed.y) > 0;
+            },
             callbacks: {
               title(items) {
                 if (!items.length) return '';
@@ -453,20 +831,46 @@
             },
           },
         },
+        onHover(event, _active, activeChart) {
+          if (spend) return;
+          const elements = activeChart.getElementsAtEventForMode(
+            event,
+            'nearest',
+            { intersect: true },
+            false,
+          );
+          const dataset = elements.length
+            ? activeChart.data.datasets[elements[0].datasetIndex]
+            : null;
+          setHoverSegment(dataset && dataset.segment ? dataset.segment : null);
+        },
         scales,
       },
     };
   }
 
+  function setHoverSegment(segment) {
+    if (!chart || hoverSegment === segment) return;
+    hoverSegment = segment;
+    // Chart.js clones dataset objects on update; re-render through a color
+    // callback so both highlight and reset always use the live hover state.
+    chart.update();
+  }
+
   function renderChart() {
     if (!dailyState) return;
-    const model = dailyChartModel(dailyState, metric);
+    const selected = selectedProviderIds();
+    hoverSegment = null;
+    const model = dailyChartModel(dailyState, metric, selected);
     const canvas = el('daily-chart');
     if (canvas && typeof Chart !== 'undefined') {
       if (chart) chart.destroy();
       chart = new Chart(canvas, chartConfig(model));
+      canvas.onmouseleave = () => setHoverSegment(null);
+    } else {
+      chart = null;
     }
-    const lines = dailySummaryLines(dailyState, metric);
+    const lines = dailySummaryLines(dailyState, metric, selected);
     const summary = el('daily-summary');
     if (summary) {
       summary.replaceChildren();
@@ -480,6 +884,7 @@
     text('chart-mode-note', metric === 'spend'
       ? 'Stacked native-currency spend. USD on the left axis; INR on the right axis.'
       : 'Daily LLM tokens. Bedrock Cost Explorer does not expose a token series.');
+    renderProviderFilter();
     renderSourceBanner();
   }
 
@@ -558,6 +963,10 @@
     usagePercent,
     stateLabel,
     summarizeCards,
+    groupProviders,
+    tokenBreakdown,
+    hasTokenActivity,
+    applySegmentHighlight,
     dailyChartModel,
     dailySummaryLines,
     dateLabel,

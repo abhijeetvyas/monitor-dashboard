@@ -195,15 +195,48 @@ function emptyDailyPoint() {
   return { spend: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
 }
 
+function hasMetric(metrics, key) {
+  return Boolean(metrics) && Object.prototype.hasOwnProperty.call(metrics, key) && num(metrics[key]) !== null;
+}
+
 function addMetrics(target, metrics) {
   const spend = num(metrics && metrics.spend);
   const prompt = num(metrics && metrics.prompt_tokens);
   const completion = num(metrics && metrics.completion_tokens);
   const total = num(metrics && metrics.total_tokens);
+  const cacheRead = num(metrics && metrics.cache_read_input_tokens);
   target.spend += spend || 0;
   target.promptTokens += prompt || 0;
   target.completionTokens += completion || 0;
   target.totalTokens += total || 0;
+
+  target._sawModel = true;
+  const hasSplit = hasMetric(metrics, 'prompt_tokens')
+    && hasMetric(metrics, 'completion_tokens')
+    && hasMetric(metrics, 'cache_read_input_tokens');
+  if (hasSplit) {
+    // LiteLLM's prompt_tokens includes cache-hit input. Expose uncached input
+    // separately so input + cached + output never double-counts the cache.
+    target._cachedTokens = (target._cachedTokens || 0) + (cacheRead || 0);
+  } else {
+    target._splitComplete = false;
+  }
+}
+
+function finalizeDailyPoint(point) {
+  const split = point._sawModel && point._splitComplete !== false;
+  const cachedTokens = Math.min(point._cachedTokens || 0, point.promptTokens);
+  delete point._sawModel;
+  delete point._splitComplete;
+  delete point._cachedTokens;
+  if (split) {
+    // The API supplied all three components for every matched model; expose
+    // them as a progressive enhancement. Otherwise leave the total-only shape.
+    point.inputTokens = Math.max(0, point.promptTokens - cachedTokens);
+    point.cachedTokens = cachedTokens;
+    point.outputTokens = point.completionTokens;
+  }
+  return point;
 }
 
 function providerDailyFromResults(results, providerId) {
@@ -214,15 +247,16 @@ function providerDailyFromResults(results, providerId) {
     if (!row || typeof row.date !== 'string') continue;
     const models = row.breakdown && row.breakdown.models ? row.breakdown.models : {};
     let point = byDate.get(row.date);
-    if (!point) {
-      point = emptyDailyPoint();
-      byDate.set(row.date, point);
-    }
     for (const [modelName, entry] of Object.entries(models)) {
       if (!matcher.test(modelName)) continue;
+      if (!point) {
+        point = emptyDailyPoint();
+        byDate.set(row.date, point);
+      }
       addMetrics(point, entry && entry.metrics);
     }
   }
+  for (const point of byDate.values()) finalizeDailyPoint(point);
   return byDate;
 }
 
@@ -232,11 +266,40 @@ function mtdFromDaily(results, providerId) {
   return spend;
 }
 
+function finite(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function addPoint(target, point) {
   target.spend += point.spend;
   target.promptTokens += point.promptTokens;
   target.completionTokens += point.completionTokens;
   target.totalTokens += point.totalTokens;
+  target._pointCount = (target._pointCount || 0) + 1;
+  if (finite(point.inputTokens) && finite(point.cachedTokens) && finite(point.outputTokens)) {
+    target._splitCount = (target._splitCount || 0) + 1;
+    target._inputTokens = (target._inputTokens || 0) + point.inputTokens;
+    target._cachedTokens = (target._cachedTokens || 0) + point.cachedTokens;
+    target._outputTokens = (target._outputTokens || 0) + point.outputTokens;
+  }
+}
+
+function finalizeTotals(target) {
+  const split = target._pointCount > 0 && target._splitCount === target._pointCount;
+  const inputTokens = target._inputTokens || 0;
+  const cachedTokens = target._cachedTokens || 0;
+  const outputTokens = target._outputTokens || 0;
+  delete target._pointCount;
+  delete target._splitCount;
+  delete target._inputTokens;
+  delete target._cachedTokens;
+  delete target._outputTokens;
+  if (split) {
+    target.inputTokens = inputTokens;
+    target.cachedTokens = cachedTokens;
+    target.outputTokens = outputTokens;
+  }
+  return target;
 }
 
 // --- LLMAPI.ai fetcher -----------------------------------------------------
@@ -541,6 +604,8 @@ async function getDaily({ month, now = Date.now(), force = false, env = process.
       addPoint(providers[provider.id].totals, point);
     }
   }
+
+  for (const provider of DAILY_PROVIDERS) finalizeTotals(providers[provider.id].totals);
 
   const payload = { month: normalized.month, days, providers };
   dailyCache.set(cacheKey, { t: now, data: payload });
